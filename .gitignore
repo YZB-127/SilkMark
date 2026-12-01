@@ -1,0 +1,26 @@
+# Build outputs & MSVC intermediates
+build/
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.tlog
+*.log
+
+# Local portable configs & secrets (prevent API key leaks)
+config.ini
+deepseek.ini
+silksnap.ini
+SilkMark.ini
+.env
+
+# IDE / OS temporary files
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
