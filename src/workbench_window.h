@@ -35,6 +35,13 @@ struct WorkbenchCallbacks {
     std::function<void()> onThemeOrSyncChanged;
     std::function<void()> onPreviewPopup;
     std::function<void()> onPreviewToast;
+    std::function<void()> onSpawnBlurPatch;
+    std::function<void()> onCloseAllBlurs;
+    std::function<void(int opacityPct)> onGhostOpacityChanged;
+    std::function<void()> onRestoreAllGhosts;
+    std::function<void(bool stealth)> onStealthChanged;
+    std::function<void()> onCircleAsk;
+    std::function<void()> onTtsTestToggle;
     std::function<bool()> isAutoStart;
     std::function<void(bool)> setAutoStart;
     std::function<void()> onQuitApp;
@@ -114,6 +121,8 @@ private:
         SwatchColor3,
         SwatchColor4,
         SliderStrokeWidth,
+        ToggleLaserMode,
+        ToggleSmartShape,
         SegBtnX2,
         SegBtnX1,
         BtnStartCapture,
@@ -182,8 +191,17 @@ private:
         CapBtnStartCapture,
         CapBtnCloseAllPins,
         CapSliderPopupFont,
+        CapToggleStealth,
         CapBtnJumpAiEngine,
         CapBtnJumpHotkey,
+        CapTtsVoice0,
+        CapTtsVoice1,
+        CapTtsVoice2,
+        CapTtsVoice3,
+        CapTtsVoice4,
+        CapTtsVoice5,
+        CapSliderTtsRate,
+        CapBtnTtsTest,
         // Page 5 (System & Startup toggles)
         ToggleDefaultFullscreen,
         // Page 4 (SmartClicker AI — 智点)
@@ -240,6 +258,11 @@ private:
         PresSegKcLeft,
         PresSegKcRight,
         PresBtnKeycastDemo,
+        // Page 0 Row 3 (Privacy Blur Patches + Ghost Window Click-Through)
+        ToyBtnSpawnBlur,
+        ToyBtnClearBlurs,
+        ToySliderGhostOpacity,
+        ToyBtnRestoreGhosts,
         // Footer
         BtnQuitApp
     };
@@ -258,6 +281,7 @@ private:
     struct GeneralMetrics {
         float headerY = 0, colW = 0, leftX = 0, rightX = 0;
         float row1Y = 0, row1H = 0, row2Y = 0, row2H = 0;
+        float row3Y = 0, row3H = 0;
         float totalBottom = 0;
     };
     struct ShortcutsMetrics {
@@ -419,7 +443,9 @@ private:
     D2D1_RECT_F clkPgMovingTargetRect_{};
     D2D1_RECT_F presSliderRadiusTrack_{};
     D2D1_RECT_F presSliderDimTrack_{};
+    D2D1_RECT_F toySliderGhostOpacityTrack_{};
     D2D1_RECT_F capSliderPopupFontTrack_{};
+    D2D1_RECT_F capSliderTtsRateTrack_{};
     float       lastClickYDip_ = 0.0f;
 
     // Smooth vertical scroll state for the right main canvas (ready for arbitrarily many future cards!).

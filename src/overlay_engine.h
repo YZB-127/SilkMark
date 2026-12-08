@@ -53,12 +53,27 @@ public:
     void UndoLastStroke();
     void ClearAll();
 
+    // Thread-safe helpers for Circle-to-Ask (Alt+Q):
+    // Returns the virtual-screen bounding box of the most recent stroke (padded & clamped).
+    bool GetLastStrokeScreenRect(RECT& outRect);
+    // Synchronously hides/restores overlay window for 1ms clean desktop capture without ink occlusion.
+    void SetTempHidden(bool hidden);
+
 private:
     struct Stroke {
+        enum class ShapeKind : uint8_t {
+            Freehand = 0,
+            Line     = 1,
+            Ellipse  = 2,
+            Rect     = 3
+        };
         std::vector<D2D1_POINT_2F> points;
         D2D1_RECT_F bounds{0.0f, 0.0f, 0.0f, 0.0f};
         float width = 4.0f;
         uint32_t colorRgb = 0xFF2424;
+        ShapeKind shapeKind = ShapeKind::Freehand;
+        bool isLaser = false;
+        ULONGLONG finishTick = 0;
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> bakedGeometry;
     };
 
@@ -81,11 +96,15 @@ private:
     void StartLocalStroke(float lx, float ly, float width, uint32_t colorRgb);
     void AddLocalPoint(float lx, float ly);
     void FinishActiveStroke();
+    void TrySnapStrokeToShape(Stroke& s);
+    void PruneExpiredLaserStrokes(ULONGLONG nowTick);
+    bool HasActiveLaserStrokes() const;
+    void UpdateLastStrokeBoundsCache(const Stroke& s);
     void EraseAlongSegment(D2D1_POINT_2F a, D2D1_POINT_2F b);
 
     void ProcessCommands();
     void RenderFrame();
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> BuildSmoothGeometry(const std::vector<D2D1_POINT_2F>& pts);
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> BuildSmoothGeometry(const std::vector<D2D1_POINT_2F>& pts, Stroke::ShapeKind kind);
     void PushCommand(const DrawCommand& cmd);
 
     SharedState& state_;
@@ -122,10 +141,17 @@ private:
     std::vector<DrawCommand> pendingCmds_;
     std::vector<DrawCommand> localCmds_;
 
+    // Cached virtual-screen bounds of the most recent stroke for Circle-to-Ask (Alt+Q).
+    SRWLOCK boundsLock_ = SRWLOCK_INIT;
+    RECT lastStrokeScreenRect_{};
+    bool hasLastStrokeRect_ = false;
+    ULONGLONG lastStrokeRectTick_ = 0;
+
     // Retained strokes.
     std::vector<Stroke> completedStrokes_;
     Stroke activeStroke_;
     bool hasActiveStroke_ = false;
+    bool tempHidden_ = false;
 
     // Direct3D11 / DXGI / Direct2D / DirectComposition objects.
     bool graphicsReady_ = false;

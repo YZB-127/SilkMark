@@ -117,15 +117,17 @@ WorkbenchWindow::GeneralMetrics WorkbenchWindow::CalcGeneralMetrics(const Canvas
     m.leftX       = f.contentX;
     m.rightX      = f.contentX + m.colW + kCardGap;
     m.row1Y       = m.headerY + 62.0f;
-    m.row1H       = 244.0f;
+    m.row1H       = 278.0f;
     m.row2Y       = m.row1Y + m.row1H + kCardGap;
     m.row2H       = 236.0f;
-    m.totalBottom = m.row2Y + m.row2H + 28.0f;
+    m.row3Y       = m.row2Y + m.row2H + kCardGap;
+    m.row3H       = 236.0f;
+    m.totalBottom = m.row3Y + m.row3H + 28.0f;
     return m;
 }
 
 constexpr float kScExtGap = 18.0f;
-constexpr float kScExtH   = 158.0f;
+constexpr float kScExtH   = 222.0f;
 constexpr float kScSysH   = 114.0f;
 constexpr float kThemeCompHdrH  = 46.0f;
 constexpr float kThemeCompCardH = 214.0f;
@@ -892,12 +894,14 @@ void WorkbenchWindow::EnsureLayout(float w, float h) {
 
     // 3. Scrollable Main Canvas Controls & HLSL Glass Cards (Pages 0..5).
     if (activePage_ == 0) {
-        // PAGE 0: 屏幕演示 (Row 1: 丝滑缩放 + 屏幕标注 | Row 2: 鼠标聚光灯 + 按键回显)
+        // PAGE 0: 屏幕演示 (Row 1: 丝滑缩放 + 屏幕标注 | Row 2: 鼠标聚光灯 + 按键回显 | Row 3: 实时隐私打码块 + 任意窗口幽灵穿透)
         const GeneralMetrics m = CalcGeneralMetrics(f);
         addScrolledGlassCard(m.leftX,  m.row1Y, m.leftX  + m.colW, m.row1Y + m.row1H, 14.0f);
         addScrolledGlassCard(m.rightX, m.row1Y, m.rightX + m.colW, m.row1Y + m.row1H, 14.0f);
         addScrolledGlassCard(m.leftX,  m.row2Y, m.leftX  + m.colW, m.row2Y + m.row2H, 14.0f);
         addScrolledGlassCard(m.rightX, m.row2Y, m.rightX + m.colW, m.row2Y + m.row2H, 14.0f);
+        addScrolledGlassCard(m.leftX,  m.row3Y, m.leftX  + m.colW, m.row3Y + m.row3H, 14.0f);
+        addScrolledGlassCard(m.rightX, m.row3Y, m.rightX + m.colW, m.row3Y + m.row3H, 14.0f);
 
         // Header quick actions: Reset Zoom & Clear Lines
         addScrolledHit(ControlId::BtnResetZoom,  D2D1::RectF(f.contentX + f.contentW - 200.0f, m.headerY + 8.0f, f.contentX + f.contentW - 104.0f, m.headerY + 40.0f));
@@ -933,11 +937,15 @@ void WorkbenchWindow::EnsureLayout(float w, float h) {
             }
             previewCurveBox_ = D2D1::RectF(cx + 190.0f, m.row1Y + 54.0f, cx + cw, m.row1Y + 94.0f);
 
-            sliderWidthTrack_ = D2D1::RectF(cx, m.row1Y + 136.0f, cx + cw, m.row1Y + 143.0f);
-            addScrolledHit(ControlId::SliderStrokeWidth, D2D1::RectF(cx - 4.0f, m.row1Y + 122.0f, cx + cw + 4.0f, m.row1Y + 156.0f));
+            sliderWidthTrack_ = D2D1::RectF(cx, m.row1Y + 132.0f, cx + cw, m.row1Y + 139.0f);
+            addScrolledHit(ControlId::SliderStrokeWidth, D2D1::RectF(cx - 4.0f, m.row1Y + 118.0f, cx + cw + 4.0f, m.row1Y + 152.0f));
 
-            const float btnY = m.row1Y + 168.0f;
             const float halfSeg = (cw - 8.0f) * 0.5f;
+            const float modeRowY = m.row1Y + 156.0f;
+            addScrolledHit(ControlId::ToggleLaserMode,  D2D1::RectF(cx, modeRowY, cx + halfSeg, modeRowY + 30.0f));
+            addScrolledHit(ControlId::ToggleSmartShape, D2D1::RectF(cx + halfSeg + 8.0f, modeRowY, cx + cw, modeRowY + 30.0f));
+
+            const float btnY = m.row1Y + 196.0f;
             addScrolledHit(ControlId::SegBtnX2, D2D1::RectF(cx, btnY, cx + halfSeg, btnY + 36.0f));
             addScrolledHit(ControlId::SegBtnX1, D2D1::RectF(cx + halfSeg + 8.0f, btnY, cx + cw, btnY + 36.0f));
         }
@@ -1414,7 +1422,9 @@ void WorkbenchWindow::DrawGeneralPage(ID2D1RenderTarget* rt, const CanvasFrame& 
                    fixedClip, hoveredId_ == ControlId::ToggleFixedClip, kBlue, th);
 
         DrawTextStr(rt, L"按住修饰键滚轮缩放 · 中键或复位热键恢复 100%", fmtSmall_.Get(),
-                    D2D1::RectF(cx, m.row1Y + 211.0f, cx + cw, m.row1Y + 233.0f), ThemeRgb(th.textDim));
+                    D2D1::RectF(cx, m.row1Y + 216.0f, cx + cw, m.row1Y + 238.0f), ThemeRgb(th.textDim));
+        DrawTextStr(rt, L"支持固定视野防光标逃逸，或边缘平滑跟手平移", fmtSmall_.Get(),
+                    D2D1::RectF(cx, m.row1Y + 238.0f, cx + cw, m.row1Y + 260.0f), ThemeRgb(th.textDim));
     }
 
     // --- CARD 2: 屏幕标注 ---
@@ -1480,10 +1490,10 @@ void WorkbenchWindow::DrawGeneralPage(ID2D1RenderTarget* rt, const CanvasFrame& 
 
         wchar_t wBuf[32]{};
         swprintf_s(wBuf, L"%.1f px", strokeW);
-        DrawTextStr(rt, L"线条粗细（支持同屏多色独立标注）", fmtLabel_.Get(), D2D1::RectF(cx, m.row1Y + 106.0f, cx + cw - 90.0f, m.row1Y + 128.0f), cMuted);
+        DrawTextStr(rt, L"线条粗细（支持同屏多色独立标注）", fmtLabel_.Get(), D2D1::RectF(cx, m.row1Y + 102.0f, cx + cw - 90.0f, m.row1Y + 124.0f), cMuted);
         if (fmtMono_) {
             fmtMono_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            DrawTextStr(rt, wBuf, fmtMono_.Get(), D2D1::RectF(cx + cw - 86.0f, m.row1Y + 106.0f, cx + cw, m.row1Y + 128.0f), cPrimary);
+            DrawTextStr(rt, wBuf, fmtMono_.Get(), D2D1::RectF(cx + cw - 86.0f, m.row1Y + 102.0f, cx + cw, m.row1Y + 124.0f), cPrimary);
             fmtMono_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         float wNorm = (strokeW - 2.0f) / (8.0f - 2.0f);
@@ -1491,15 +1501,25 @@ void WorkbenchWindow::DrawGeneralPage(ID2D1RenderTarget* rt, const CanvasFrame& 
                    draggingSlider_ == ControlId::SliderStrokeWidth || hoveredId_ == ControlId::SliderStrokeWidth, activeInk, th);
 
         const float halfSeg = (cw - 8.0f) * 0.5f;
+        const bool laserOn = state_.laserMode.load(std::memory_order_relaxed);
+        const bool snapOn  = state_.smartShapeSnap.load(std::memory_order_relaxed);
+        const float modeRowY = m.row1Y + 156.0f;
+        DrawPillButton(rt, D2D1::RectF(cx, modeRowY, cx + halfSeg, modeRowY + 30.0f),
+                       laserOn ? L"✦ 激光笔残影：开" : L"✦ 激光笔残影：关",
+                       hoveredId_ == ControlId::ToggleLaserMode, laserOn, false, ThemeRgb(0xEC4899), th);
+        DrawPillButton(rt, D2D1::RectF(cx + halfSeg + 8.0f, modeRowY, cx + cw, modeRowY + 30.0f),
+                       snapOn ? L"◇ 图形吸附：开" : L"◇ 图形吸附：关",
+                       hoveredId_ == ControlId::ToggleSmartShape, snapOn, false, kGreen, th);
+
         DrawSegment(rt,
-            D2D1::RectF(cx, m.row1Y + 168.0f, cx + halfSeg, m.row1Y + 204.0f),
-            D2D1::RectF(cx + halfSeg + 8.0f, m.row1Y + 168.0f, cx + cw, m.row1Y + 204.0f),
+            D2D1::RectF(cx, m.row1Y + 196.0f, cx + halfSeg, m.row1Y + 232.0f),
+            D2D1::RectF(cx + halfSeg + 8.0f, m.row1Y + 196.0f, cx + cw, m.row1Y + 232.0f),
             L"前画笔 / 后橡皮", L"后画笔 / 前橡皮",
             backIsDraw, hoveredId_, ControlId::SegBtnX2, ControlId::SegBtnX1,
             activeInk, activeInk, th
         );
-        DrawTextStr(rt, L"点按切画笔/橡皮，左键拖动划线或擦除整笔，右键 / Esc 退出", fmtSmall_.Get(),
-                    D2D1::RectF(cx, m.row1Y + 211.0f, cx + cw, m.row1Y + 233.0f), ThemeRgb(th.textDim));
+        DrawTextStr(rt, L"左键划线/擦整笔 · Alt+Q 画圈即问 DeepSeek · 右键 / Esc 退出", fmtSmall_.Get(),
+                    D2D1::RectF(cx, m.row1Y + 242.0f, cx + cw, m.row1Y + 264.0f), ThemeRgb(th.textDim));
     }
 
     // --- ROW 2 (CARD 3 & CARD 4): 鼠标聚光灯 + 按键实时回显 ---
@@ -1625,26 +1645,30 @@ void WorkbenchWindow::DrawShortcutsPage(ID2D1RenderTarget* rt, const CanvasFrame
         DrawTextStr(rt, keyLabel, fmtMono_.Get(), keyR, kTxt);
     }
 
-    // --- CARD 2: 扩展模块全局热键一览 (6 Fixed System / Module Hotkeys) ---
+    // --- CARD 2: 扩展模块全局热键一览 (10 Fixed System / Module Hotkeys) ---
     const float extY = m.listBot + kScExtGap;
     DrawCard(rt, D2D1::RectF(f.contentX, extY, f.contentX + f.contentW, extY + kScExtH),
              L"扩展模块全局热键一览", L"全局生效", kCyan, th);
     {
         struct ExtKey { std::wstring_view key; std::wstring_view desc; D2D1_COLOR_F col; };
-        const ExtKey exts[6] = {
+        const ExtKey exts[10] = {
             {L"F6",               L"智点 AI：启动 / 停止智能连点",         kCyan},
             {L"Ctrl + Shift + L", L"屏幕演示：开启 / 关闭鼠标聚光灯",      kPink},
             {L"F7",               L"智点 AI：拾取当前鼠标屏幕坐标",        kCyan},
             {L"Ctrl + Shift + K", L"屏幕演示：开启 / 关闭按键实时回显",    kBlue},
+            {L"Alt + Q",          L"画圈即问：截取最后一笔圈选区问 DeepSeek", kAmber},
+            {L"Alt + R",          L"全局划词朗读：朗读选中文字 / 再按停止", kCyan},
+            {L"Ctrl + Shift + B", L"隐私打码块：新建实时毛玻璃 / 马赛克遮挡", kViolet},
+            {L"Ctrl + Shift + T", L"幽灵穿透：鼠标下任意窗口置顶穿透 / 还原", kViolet},
             {L"ESC",              L"全局急停：退出画笔/橡皮 · 中止连点脚本 · 退出截屏贴图", kRed},
-            {L"F11",              L"工作台窗口：全屏模式 ↔ 悬浮窗口切换",  kViolet},
+            {L"F11",              L"工作台窗口：全屏模式 ↔ 悬浮窗口切换",  kGreen},
         };
         const D2D1_COLOR_F kbdBgCol  = ThemeRgb(th.keycapRgb, th.keycapAlpha);
         const D2D1_COLOR_F kbdRimCol = ThemeRgb(th.borderRgb, th.borderAlpha * 0.80f);
         const float colGap = 24.0f;
         const float colW   = (f.contentW - 40.0f - colGap) * 0.5f;
         const float capW   = std::min(144.0f, colW * 0.40f);
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 10; ++i) {
             const int col = i % 2;
             const int row = i / 2;
             const float x = f.contentX + 20.0f + static_cast<float>(col) * (colW + colGap);
@@ -2767,6 +2791,20 @@ void WorkbenchWindow::HandleClick(ControlId id, float xDip) {
         int idx = static_cast<int>(id) - static_cast<int>(ControlId::SwatchColor0);
         if (state_.strokeColorIndex.load(std::memory_order_relaxed) == idx) return;
         state_.strokeColorIndex.store(idx, std::memory_order_relaxed);
+        SaveConfig(state_);
+        break;
+    }
+
+    case ControlId::ToggleLaserMode: {
+        bool next = !state_.laserMode.load(std::memory_order_relaxed);
+        state_.laserMode.store(next, std::memory_order_release);
+        SaveConfig(state_);
+        break;
+    }
+
+    case ControlId::ToggleSmartShape: {
+        bool next = !state_.smartShapeSnap.load(std::memory_order_relaxed);
+        state_.smartShapeSnap.store(next, std::memory_order_release);
         SaveConfig(state_);
         break;
     }

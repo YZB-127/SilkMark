@@ -4,6 +4,39 @@
 
 ---
 
+## v5.4 — 2026-12-04
+
+### 六大核心能力全量实装：画圈即问（原生 2D 数学公式引擎）/ 全局划词朗读 / 防共享隐身 / 激光笔与图形吸附 / 实时毛玻璃隐私打码块 / 任意窗口幽灵穿透
+- **画圈即问（Circle to Ask，`Alt + Q`）+ 原生 Direct2D Markdown & 2D LaTeX 数学排版引擎 + 浮窗交互增强（[rich_math_renderer.h](src/rich_math_renderer.h) / [rich_math_renderer.cpp](src/rich_math_renderer.cpp) / [overlay_engine.cpp](src/overlay_engine.cpp) / [deepseek_translator.cpp](src/deepseek_translator.cpp) / [translation_popup.h](src/translation_popup.h) / [translation_popup.cpp](src/translation_popup.cpp) / [main.cpp](src/main.cpp)）**：
+  - 使用屏幕画笔在屏幕上随手圈出任意代码报错、数学公式、外文段落、图表或界面区域后，按下 **`Alt + Q`**（或点击托盘「画圈即问」），覆盖层瞬时隐藏 `1 ms` 并通过 `DwmFlush()` 同步后截取干净无红线的包围盒区域，直接交给 DeepSeek 多模态流式引擎弹出「画圈即问」专属中文解答浮窗。
+  - **纯原生 C++20 Direct2D + DirectWrite + Cambria Math 富文本与 2D 数学公式引擎（零 WebView2 / 零 JS 依赖）**：内置递归下降 LaTeX 解析器与 TeX 盒子模型，原生渲染 `#/##/###` 分节标题、加粗高亮、行内代码胶囊、序号步骤徽章、绿色高亮结论引用卡（`>`）、代码块（```` ``` ````）以及真正 2D 数学公式（斜体变量、真上下标 $e^{-t}$/$x_1(0)$、横线上下分式 `\frac`、大积分/求和上下限 `\int_0^t`/`\sum`、矢量根号 `\sqrt`、自动拉伸括号 `\left...\right` 与 `cases`/矩阵环境），通过 DirectWrite `IDWriteInlineObject` 与中文段落自然混排对齐基线。
+  - **小窗实用工具全面升级**：新增 **8 向边缘拖拽缩放**（右下角微缩纹理提示）与顶栏一键 **`宽屏`** 切换；底栏升级为 **`复制文本`**（自动转美观 Unicode 纯文本）、**`复制 MD`**（保留原始 Markdown + `$LaTeX$` 直贴 Obsidian/Notion/Typora）、**`复制图`**、**`重截`**、**`深度详析`**（一键开启思考模式 + 教材/考研压轴级超全推导重算）与 **`重试`**；新增 `PgUp`/`PgDn`/`↑`/`↓`/`Home`/`End` 键盘滚动与 `Ctrl+Shift+C` 复制源码。
+  - **金牌助教级 Prompt 重构**：强制要求 DeepSeek **先完整验算再下结论**（杜绝抢答自相矛盾）、严格按「核心判定依据 → 分步详细推导 → 最终结论与避坑点」结构化讲解，并强制输出标准 `$...$` / `$$...$$` LaTeX 公式（彻底告别 `e^(-t)`、`∫₀ᵗ` 等机器混排）。
+- **防共享 / 防录屏隐身模式（Stealth Mode，`WDA_EXCLUDEFROMCAPTURE`）（[pin_overlay.h](src/pin_overlay.h) / [pin_overlay.cpp](src/pin_overlay.cpp) / [translation_popup.cpp](src/translation_popup.cpp) / [main.cpp](src/main.cpp)）**：
+  - 为 **悬浮贴图（`PinManager`）** 与 **AI 翻译 / 画圈即问弹窗（`TranslationPopup`）** 原生接入 Windows `SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)` 硬件级隐身：本机肉眼清晰可见，而 OBS 录屏、腾讯会议 / Zoom / Teams 共享屏幕与系统截屏画面中完全隐身不穿帮。
+  - 支持全局开关（工作台「截屏与贴图」页 / 托盘菜单）与单窗独立切换（翻译窗顶栏新增 **`隐身`** 按钮；贴图右键菜单新增 **`防录屏 / 防共享隐身 (S)`** 及 **`S`** 快捷键，开启时以青色高亮边框明确标识）。
+- **激光笔残影（1.2s 霓虹渐隐）+ 手绘一笔成形图形吸附（[overlay_engine.h](src/overlay_engine.h) / [overlay_engine.cpp](src/overlay_engine.cpp)）**：
+  - **激光笔模式**：开启后所画笔画呈现白炽高亮芯 + 扩散霓虹外晕效果，抬笔后在 `1.2 秒` 内以二次方曲线丝滑淡出消散；淡出完毕后自动销毁笔画、隐藏覆盖层并回归 `MsgWaitForMultipleObjects(..., INFINITE)` 零功耗休眠。
+  - **手绘图形吸附（Smart Shape Snap）**：纯解析几何实时识别并自动规整三类高频演示图形——**直线拉直**（弦长比与垂直偏差判定）、**正圆 / 椭圆闭合**（中心与半轴标准差判定，近圆自动锁正圆）、**矩形规整**（四边贴合度与边命中判定）。
+- **实时毛玻璃隐私打码块（`Ctrl + Shift + B`）（[glass_toys.h](src/glass_toys.h) / [glass_toys.cpp](src/glass_toys.cpp)）**：
+  - 按 **`Ctrl + Shift + B`** 在光标旁生成可自由拖拽、8 向边缘缩放的实时隐私遮挡块——默认调用 Windows 11 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)` 由 DWM 硬件原生实时模糊底层动态窗口（`0.00 ms` CPU），支持**双击**或右键一键切换为**不透明防还原马赛克块**、右键关闭单个或全部；**刻意不设置 `WDA_EXCLUDEFROMCAPTURE`**，确保会议共享与 OBS 录屏完整遮挡敏感信息。
+- **任意窗口幽灵穿透（Ghost Window Manager，`Ctrl + Shift + T`）（[glass_toys.h](src/glass_toys.h) / [glass_toys.cpp](src/glass_toys.cpp) / [main.cpp](src/main.cpp)）**：
+  - 鼠标指向任意第三方顶层窗口按下 **`Ctrl + Shift + T`**，立即赋予其 `HWND_TOPMOST + WS_EX_LAYERED + WS_EX_TRANSPARENT`（半透明度支持 `25% ~ 85%` 自定义，默认 `55%`），鼠标点击直接穿透至底层窗口操作；对同一幽灵窗口再按 **`Ctrl + Shift + T`** 即可通过坐标命中表精确还原原始样式与 Z 序。
+  - 内置托盘/工作台一键**「还原全部幽灵窗」**，并在程序正常退出与 `WM_ENDSESSION` 系统注销/关机时强制自动还原所有被幽灵化的第三方窗口，绝不留残影。
+- **全局划词朗读（`Alt + R`）与双引擎原生语音合成（[tts_engine.h](src/tts_engine.h) / [tts_engine.cpp](src/tts_engine.cpp) / [main.cpp](src/main.cpp) / [translation_popup.cpp](src/translation_popup.cpp)）**：
+  - **全局无损划词朗读（`Alt + R`）**：在浏览器、PDF、Word、VS Code、聊天窗等任意软件中鼠标选中文字后按 **`Alt + R`**，SilkMark 自动备份原剪贴板、抓取选中文本并立即无损还原原剪贴板，随即开口朗读；朗读中再按 **`Alt + R`** 即可在 `< 5 ms` 内立即静音打断；同步支持在翻译 / 画圈即问小窗顶栏点击 **`朗读` / `停止`** 一键朗读回答（自动清洗 Markdown 并将常见数学符号转口语读法）。
+  - **100% 官方 Windows API 双引擎架构（零第三方 DLL、零临时文件）**：默认直调 Windows 11 官方 WinRT `Windows.Media.SpeechSynthesis.SpeechSynthesizer`（完整解锁系统 OneCore 多音色——瑶瑶 / 康康 / 慧慧 / Zira / Mark，并自动优先选用用户已安装的 Win11 官方自然语音包，中英文智能切换，SAPI5 兜底），内存直出 WAV 经 `waveOutWrite` 播放；同时原生支持在 `%APPDATA%\SilkMark\tts.ini` 配置任意官方 OpenAI 兼容 `POST /v1/audio/speech` 云端神经语音（经 Media Foundation 内存解码播放）。
+- **工作台 UI 与系统配置全量同步（[app_state.h](src/app_state.h) / [workbench_window.h](src/workbench_window.h) / [workbench_window.cpp](src/workbench_window.cpp) / [workbench_presenter.cpp](src/workbench_presenter.cpp)）**：
+  - **屏幕演示页**：屏幕标注卡新增 **`✦ 激光笔残影`** 与 **`◇ 图形吸附`** 快捷胶囊；底部新增第三行对称双卡——左卡 **「实时毛玻璃隐私打码块」**（生成/清除打码块），右卡 **「任意窗口幽灵穿透」**（不透明度滑条 + 一键还原全部幽灵窗）。
+  - **截屏与贴图页**：新增 **`防共享 / 防录屏隐身`** 总开关，同步标注 **`Alt + Q · 画圈即问`**，并在第二行新增通栏 **「全局划词朗读（`Alt + R`）」** 配置卡（6 组音色胶囊 + `0.8× ~ 1.8×` 语速滑条 + 一键试听/停止）。
+  - **快捷键与系统页**：全局扩展快捷键一览卡由 6 项扩展至 **10 项**（含 `Alt + R` 全局划词朗读）；所有新增偏好项完整持久化至 `config.ini`。
+
+### 性能与验证指标
+- 可执行文件体积：**`1,305.0 KB`**（`1,336,320` 字节，单文件静态编译 `/O2 /GL /LTCG /MT`，0 HLSL / C++ `/W4` 警告，零第三方 DLL 依赖）
+- 实机 Win32 验证：原生 Direct2D Markdown & 2D LaTeX 数学排版引擎实图验收通过；WinRT 官方 OneCore 离线朗读实机合成中英文 WAV 验证通过（`Microsoft Yaoyao` `196 KB` / `Microsoft Zira` `123 KB`）；隐私打码块开启后 `Visible=True` 且 `WDA=0x0`（OBS / 录屏完整生效），关闭后 100% 销毁；激光笔笔画在 `1.2s` 淡出结束后自动隐藏覆盖层回归休眠；防录屏隐身开关持久化读写正常；后台静默 CPU **`0.00 ms`**，托盘退出 `ExitCode=0`。
+
+---
+
 ## v5.3 — 2026-12-01
 
 ### 屏幕标注交互重构：PPT 风格「点按切画笔 / 整笔橡皮擦」与关联设置全面同步

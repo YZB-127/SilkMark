@@ -33,6 +33,36 @@ inline D2D1_COLOR_F Hex(uint32_t rgb, float a = 1.0f) {
     );
 }
 
+std::wstring BuildAskSystemPrompt(bool deepMode) {
+    std::wstring p =
+        L"你是 SilkMark「画圈即问」金牌学科助教与桌面视觉专家。用户刚刚在屏幕上圈选了一块区域（可能是理工科习题、数学公式推导、代码报错、外文段落、图表或软件界面）。\n"
+        L"请像一位思路极清、讲题到位的金牌学长一样，用自然、有条理、高信息密度的中文作答，并严格遵守以下铁律：\n\n"
+        L"1. **先完整验算，再下结论**：必须先逐步演算并核对每一小题，确认无误后再在结尾汇总最终答案；严禁未算完先抢答导致前后自相矛盾或中途「修正结论」。\n"
+        L"2. **分场景结构化排版（使用标准 Markdown）**：\n"
+        L"   - 若为数学 / 信号与系统 / 物理 / 理工科计算或证明题：\n"
+        L"     • 用 `### 核心判定依据` 简明点出本题用到的定义、定理或判别准则；\n"
+        L"     • 用 `### 分步详细推导` 对每一小题（如 `(1)`、`(2)`）单独分节，完整写出设变量、代入、展开、化简、对比的每一步，明确点出关键项为何相等或为何多出交叉项/常数项导致不成立，绝不跳步；\n"
+        L"     • 用 `### 最终结论与避坑点` 收尾：用 `> **最终答案**：...` 引用块高亮明确结论，并附 1 句直击要害的易错点或一句话秒杀技巧。\n"
+        L"   - 若为代码 / 报错：先用 `### 根因定位` 直击本质原因，再用 `### 修复方案` 给出可直接复制的 ``` 代码块与简要原理解释。\n"
+        L"   - 若为外文 / 图表 / 文档：先提炼核心要点，再给出地道中文翻译与关键术语拆解。\n"
+        L"3. **数学公式格式铁律（极其重要）**：\n"
+        L"   - 必须使用标准 LaTeX 语法：行内公式用 `$...$`，关键方程与多步推导用独立块级公式 `$$...$$` 单独成行；\n"
+        L"   - 严禁使用 `e^(-t)`、`∫₀ᵗ`、`sinx*f(x)`、`x1(0)`、`y1(t)+y2(t)` 这类纯文本/混排机器写法！统一写标准 LaTeX，如 `$e^{-t}$`、`$\\int_0^t \\sin x \\cdot f(x)\\,\\mathrm{d}x$`、`$x_1(0)$`、`$\\frac{a}{b}$`、`$\\neq$`；\n"
+        L"   - 重点词句用 `**加粗**`，分点利落，不要写无意义的客套开场白。";
+    if (deepMode) {
+        p += L"\n\n【当前已开启「深度详析」模式】\n"
+             L"请给出教材/考研压轴级超详尽手把手推导：完整检验每一个必要条件（如分解性、零输入线性、零状态线性、齐次性、可加性或全响应叠加原理），把每一步代数展开与合并都写全，并额外补充「为什么容易看走眼」和「考场快速口算判别法」。";
+    }
+    return p;
+}
+
+std::wstring BuildAskUserPrompt(bool deepMode) {
+    if (deepMode) {
+        return L"请对用户画圈选出的这块屏幕内容进行【深度详析】：先完整逐条验证推导，把每一步公式用标准 LaTeX（行内 $...$、块级 $$...$$）展开写清楚，最后高亮给出最终结论与秒杀技巧。";
+    }
+    return L"请仔细分析用户画圈选出的这块屏幕内容：先按步骤把关键推导/思路写完整，公式统一使用标准 LaTeX（行内 $...$、关键方程独立 $$...$$），最后高亮总结最终结论与避坑要点。";
+}
+
 } // namespace
 
 TranslationPopup::~TranslationPopup() {
@@ -72,6 +102,7 @@ void TranslationPopup::Shutdown() {
 }
 
 void TranslationPopup::ReleaseRenderResources() {
+    richDoc_.Clear();
     bodyLayout_.Reset();
     btnFmt_.Reset();
     bodyFmt_.Reset();
@@ -206,10 +237,40 @@ void TranslationPopup::SetThemeIndex(int themeIndex) {
     }
 }
 
-void TranslationPopup::ShowAndTranslate(CropPayload&& payload, DeepSeekConfig cfg, Callbacks callbacks, int themeIndex) {
+void TranslationPopup::SetStealthMode(bool stealth) {
+    stealth_ = stealth;
+    if (hwnd_) {
+        SetWindowDisplayAffinity(hwnd_, stealth_ ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void TranslationPopup::RefreshSpeakState() {
+    if (hwnd_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void TranslationPopup::ShowAndAsk(CropPayload&& payload, DeepSeekConfig cfg, Callbacks callbacks,
+                                  int themeIndex, bool stealth) {
+    cfg.systemPrompt = BuildAskSystemPrompt(false);
+    ShowAndTranslate(std::move(payload), std::move(cfg), std::move(callbacks), themeIndex, stealth,
+                     L"画圈即问", BuildAskUserPrompt(false));
+}
+
+void TranslationPopup::ShowAndTranslate(CropPayload&& payload, DeepSeekConfig cfg, Callbacks callbacks,
+                                        int themeIndex, bool stealth,
+                                        std::wstring customTitle, std::wstring customUserPrompt) {
     Close(false);
 
     themeIndex_ = themeIndex;
+    stealth_ = stealth;
+    isAskMode_ = (!customTitle.empty() && customTitle == L"画圈即问");
+    deepExplainActive_ = false;
+    wideMode_ = false;
+    userSized_ = false;
+    headerTitle_ = customTitle.empty() ? L"DeepSeek 翻译" : std::move(customTitle);
+    userPromptOverride_ = std::move(customUserPrompt);
     crop_ = std::move(payload);
     cfg_ = std::move(cfg);
     cfg_.popupFontSize = std::clamp(cfg_.popupFontSize, kMinPopupFontSize, kMaxPopupFontSize);
@@ -220,24 +281,15 @@ void TranslationPopup::ShowAndTranslate(CropPayload&& payload, DeepSeekConfig cf
     copyFeedbackUntil_ = 0;
     mouseTracking_ = false;
 
-    POINT center{(crop_.screenRect.left + crop_.screenRect.right) / 2,
-                 (crop_.screenRect.top + crop_.screenRect.bottom) / 2};
-    HMONITOR hMon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, &mi);
-
     dpiScale_ = static_cast<float>(GetDpiForSystem()) / 96.0f;
     winW_ = ComputePreferredWidth();
-    winH_ = static_cast<int>(250.0f * dpiScale_);
-    maxWinH_ = std::min(static_cast<int>(640.0f * dpiScale_),
-                        std::max(static_cast<int>(320.0f * dpiScale_),
-                                 static_cast<int>((mi.rcWork.bottom - mi.rcWork.top) * 0.76f)));
+    winH_ = static_cast<int>(260.0f * dpiScale_);
+    maxWinH_ = ComputeMaxHeight();
 
     hwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kPopupClassName,
-        L"SilkMark — DeepSeek 翻译",
+        isAskMode_ ? L"SilkMark — 画圈即问" : L"SilkMark — DeepSeek 翻译",
         WS_POPUP,
         0, 0, winW_, winH_,
         nullptr, nullptr, hInstance_, nullptr
@@ -247,10 +299,8 @@ void TranslationPopup::ShowAndTranslate(CropPayload&& payload, DeepSeekConfig cf
 
     dpiScale_ = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
     winW_ = ComputePreferredWidth();
-    winH_ = static_cast<int>(250.0f * dpiScale_);
-    maxWinH_ = std::min(static_cast<int>(640.0f * dpiScale_),
-                        std::max(static_cast<int>(320.0f * dpiScale_),
-                                 static_cast<int>((mi.rcWork.bottom - mi.rcWork.top) * 0.76f)));
+    winH_ = static_cast<int>(260.0f * dpiScale_);
+    maxWinH_ = ComputeMaxHeight();
 
     const DWORD cornerPref = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
@@ -261,6 +311,9 @@ void TranslationPopup::ShowAndTranslate(CropPayload&& payload, DeepSeekConfig cf
     }
     const COLORREF borderColor = RGB((borderRgb >> 16) & 0xFF, (borderRgb >> 8) & 0xFF, borderRgb & 0xFF);
     DwmSetWindowAttribute(hwnd_, 34 /* DWMWA_BORDER_COLOR */, &borderColor, sizeof(borderColor));
+    if (stealth_) {
+        SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    }
 
     PositionNearRect(crop_.screenRect, winW_, winH_);
 
@@ -305,10 +358,17 @@ void TranslationPopup::ShowAndTranslate(CropPayload&& payload, DeepSeekConfig cf
     StartTranslationJob();
 }
 
-void TranslationPopup::ShowPreview(DeepSeekConfig cfg, Callbacks callbacks, int themeIndex) {
+void TranslationPopup::ShowPreview(DeepSeekConfig cfg, Callbacks callbacks, int themeIndex, bool stealth) {
     Close(false);
 
     themeIndex_ = themeIndex;
+    stealth_ = stealth;
+    isAskMode_ = false;
+    deepExplainActive_ = false;
+    wideMode_ = false;
+    userSized_ = false;
+    headerTitle_ = L"DeepSeek 翻译";
+    userPromptOverride_.clear();
     cfg_ = std::move(cfg);
     cfg_.popupFontSize = std::clamp(cfg_.popupFontSize, kMinPopupFontSize, kMaxPopupFontSize);
     if (cfg_.model.empty()) cfg_.model = L"deepseek-flash";
@@ -361,6 +421,9 @@ void TranslationPopup::ShowPreview(DeepSeekConfig cfg, Callbacks callbacks, int 
     }
     const COLORREF borderColor = RGB((borderRgb >> 16) & 0xFF, (borderRgb >> 8) & 0xFF, borderRgb & 0xFF);
     DwmSetWindowAttribute(hwnd_, 34 /* DWMWA_BORDER_COLOR */, &borderColor, sizeof(borderColor));
+    if (stealth_) {
+        SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    }
 
     // Anchor cleanly near the right-center of the active work area so user can keep clicking swatches on the workbench!
     const int margin = static_cast<int>(36.0f * dpiScale_);
@@ -408,10 +471,11 @@ void TranslationPopup::ShowPreview(DeepSeekConfig cfg, Callbacks callbacks, int 
     status_ = Status::Done;
     elapsedMs_ = 420;
     translatedText_ =
-        L"这是一张实时外观预览窗：在左侧工作台切换任意全局主题或点击翻译小窗专属色点，本窗口会毫秒级联动换肤。\n\n"
-        L"重点词汇\n"
-        L"• WYSIWYG — 所见即所得（实时同步配色、边框与深浅模式）\n"
-        L"• ergonomic — 符合人体工学的（支持顶栏 A-/A+ 与 Ctrl+滚轮实时调字号）";
+        L"### 实时富文本 & 数学公式预览\n"
+        L"本窗口原生内置 **Markdown + LaTeX 2D 公式排版引擎**（零 WebView2 / 零外部依赖），支持拖拽四边缩放、顶栏一键 **宽屏**、**防录屏隐身** 与 `A-/A+` 调字号：\n"
+        L"$$y(t) = e^{-t} x(0) + \\int_0^t \\sin x \\cdot f(x)\\,\\mathrm{d}x$$\n"
+        L"- 行内公式自动对齐基线：设激励放大为 $k \\cdot f(t)$，分式 $\\frac{a+b}{2}$ 与下标 $x_1(0)$ 清晰自然。\n"
+        L"> **结论**：复制按钮同时支持「复制文本」与「复制 MD（含原始 LaTeX）」。";
 
     UpdateLayoutAndText();
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
@@ -419,11 +483,12 @@ void TranslationPopup::ShowPreview(DeepSeekConfig cfg, Callbacks callbacks, int 
 }
 
 int TranslationPopup::ComputePreferredWidth() const {
-    const float baseDip = std::clamp(
-        516.0f + (cfg_.popupFontSize - kDefaultPopupFontSize) * 18.0f,
-        492.0f,
-        680.0f
-    );
+    const float fontDelta = (cfg_.popupFontSize - kDefaultPopupFontSize) * 18.0f;
+    float baseDip = isAskMode_ ? (600.0f + fontDelta) : (528.0f + fontDelta);
+    if (wideMode_) {
+        baseDip = std::max(baseDip, 780.0f);
+    }
+    baseDip = std::clamp(baseDip, 496.0f, wideMode_ ? 920.0f : 720.0f);
     int targetW = static_cast<int>(std::round(baseDip * dpiScale_));
 
     RECT work{};
@@ -439,9 +504,88 @@ int TranslationPopup::ComputePreferredWidth() const {
     } else {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     }
-    const int maxW = std::max(static_cast<int>(440.0f * dpiScale_),
-                              static_cast<int>((work.right - work.left) * 0.85f));
+    const int maxW = std::max(static_cast<int>(480.0f * dpiScale_),
+                              static_cast<int>((work.right - work.left) * (wideMode_ ? 0.90f : 0.85f)));
     return std::min(targetW, maxW);
+}
+
+int TranslationPopup::ComputeMaxHeight() const {
+    RECT work{};
+    HMONITOR hMon = hwnd_
+        ? MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(POINT{(crop_.screenRect.left + crop_.screenRect.right) / 2,
+                                 (crop_.screenRect.top + crop_.screenRect.bottom) / 2},
+                           MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hMon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
+    const int workH = std::max(360, static_cast<int>(work.bottom - work.top));
+    const float capDip = wideMode_ ? 860.0f : (isAskMode_ ? 720.0f : 640.0f);
+    const float ratio  = wideMode_ ? 0.84f  : (isAskMode_ ? 0.80f  : 0.76f);
+    return std::min(static_cast<int>(capDip * dpiScale_),
+                    std::max(static_cast<int>(320.0f * dpiScale_),
+                             static_cast<int>(workH * ratio)));
+}
+
+void TranslationPopup::ToggleWideMode() {
+    wideMode_ = !wideMode_;
+    userSized_ = false;
+    maxWinH_ = ComputeMaxHeight();
+    UpdateLayoutAndText(false);
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void TranslationPopup::TriggerDeepExplain() {
+    if (crop_.bgraPixels.empty()) return;
+    deepExplainActive_ = true;
+    cfg_.enableThinking = true;
+    cfg_.systemPrompt = BuildAskSystemPrompt(true);
+    userPromptOverride_ = BuildAskUserPrompt(true);
+    headerTitle_ = L"画圈即问 · 详析";
+    if (!wideMode_ && !userSized_) {
+        wideMode_ = true;
+        maxWinH_ = ComputeMaxHeight();
+    }
+    StartTranslationJob();
+}
+
+RichMathTheme TranslationPopup::BuildRichTheme(bool isErrorState) const {
+    RichMathTheme rt{};
+    if (themeIndex_ >= 0) {
+        const auto& th = silk::GetTheme(themeIndex_);
+        rt.isLight       = th.isLight;
+        rt.textPrimary   = isErrorState ? (th.isLight ? 0xDC2626u : 0xFDA4AFu) : th.textPrimary;
+        rt.textHeading   = isErrorState ? rt.textPrimary : th.textPrimary;
+        rt.textMuted     = th.textMuted;
+        rt.accentPrimary = th.accentPrimary;
+        rt.accentSecond  = th.accentCapture;
+        rt.accentSuccess = th.accentSuccess;
+        rt.mathColor     = th.isLight ? 0x0F172Au : 0xF8FAFCu;
+        rt.codeColor     = th.isLight ? 0x0369A1u : 0x7DD3FCu;
+        rt.cardBg        = th.isLight ? 0xEEF4FCu : th.cardRgb;
+        rt.codeBg        = th.isLight ? 0xE2E8F0u : 0x0A0F1Cu;
+        rt.quoteBg       = th.isLight ? 0xECFDF5u : 0x10252Bu;
+        rt.borderRgb     = th.sepRgb;
+    } else {
+        rt.isLight       = false;
+        rt.textPrimary   = isErrorState ? 0xFDA4AFu : 0xE2E8F0u;
+        rt.textHeading   = isErrorState ? 0xFDA4AFu : 0xF8FAFCu;
+        rt.textMuted     = 0x94A3B8u;
+        rt.accentPrimary = 0x38BDF8u;
+        rt.accentSecond  = 0xA78BFAu;
+        rt.accentSuccess = 0x34D399u;
+        rt.mathColor     = 0xF8FAFCu;
+        rt.codeColor     = 0x7DD3FCu;
+        rt.cardBg        = 0x161F33u;
+        rt.codeBg        = 0x0A0F1Cu;
+        rt.quoteBg       = 0x11252Cu;
+        rt.borderRgb     = 0xFFFFFFu;
+    }
+    return rt;
 }
 
 void TranslationPopup::RebuildBodyFont() {
@@ -553,7 +697,7 @@ void TranslationPopup::StartTranslationJob() {
         PostMessageW(targetHwnd, WM_APP_STREAM_DONE, 0, 0);
     };
 
-    translator_.StartTranslateAsync(cfg_, std::move(encodedBytes), std::move(mimeType), std::move(cb));
+    translator_.StartTranslateAsync(cfg_, std::move(encodedBytes), std::move(mimeType), std::move(cb), userPromptOverride_);
 }
 
 void TranslationPopup::HandleStreamDelta() {
@@ -603,98 +747,103 @@ void TranslationPopup::HandleStreamFinished() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void TranslationPopup::UpdateLayoutAndText() {
-    if (!hwnd_ || !dwriteFactory_ || !bodyFmt_) return;
+void TranslationPopup::UpdateLayoutAndText(bool keepWindowSize) {
+    if (!hwnd_ || !dwriteFactory_) return;
 
-    const int desiredW = ComputePreferredWidth();
+    maxWinH_ = ComputeMaxHeight();
+    const int desiredW = (keepWindowSize || userSized_) ? winW_ : ComputePreferredWidth();
     const float padX = 18.0f * dpiScale_;
     const float headerH = 46.0f * dpiScale_;
     const float footerH = 48.0f * dpiScale_;
     const float bodyPadTop = 14.0f * dpiScale_;
     const float bodyPadBot = 14.0f * dpiScale_;
-    const float textW = std::max(120.0f, static_cast<float>(desiredW) - padX * 2.0f - 10.0f * dpiScale_);
+    const float textW = std::max(140.0f, static_cast<float>(desiredW) - padX * 2.0f - 10.0f * dpiScale_);
 
     std::wstring displayText;
-    if (status_ == Status::MissingApiKey || status_ == Status::Error) {
+    const bool isErr = (status_ == Status::MissingApiKey || status_ == Status::Error);
+    if (isErr) {
         displayText = errorText_;
     } else if (!translatedText_.empty()) {
         displayText = translatedText_;
     } else {
         static constexpr const wchar_t* kDots[] = {L".", L"..", L"..."};
-        displayText = std::wstring(L"DeepSeek 正在识别截图中的文字并翻译") + kDots[(animFrame_ / 3) % 3];
+        const wchar_t* waitMsg = isAskMode_
+            ? (deepExplainActive_ ? L"DeepSeek 正在深度推演并排版数学公式" : L"DeepSeek 正在分析圈选内容并排版解答")
+            : L"DeepSeek 正在识别截图中的文字并翻译";
+        displayText = std::wstring(waitMsg) + kDots[(animFrame_ / 3) % 3];
     }
 
-    bodyLayout_.Reset();
-    dwriteFactory_->CreateTextLayout(
-        displayText.c_str(),
-        static_cast<UINT32>(displayText.size()),
-        bodyFmt_.Get(),
-        textW,
-        4096.0f * dpiScale_,
-        &bodyLayout_
+    const RichMathTheme richTheme = BuildRichTheme(isErr);
+    const float measuredH = std::max(
+        48.0f * dpiScale_,
+        richDoc_.Layout(dwriteFactory_.Get(), displayText, textW, cfg_.popupFontSize, dpiScale_, richTheme)
     );
-
-    float measuredH = 64.0f * dpiScale_;
-    if (bodyLayout_) {
-        DWRITE_TEXT_METRICS tm{};
-        if (SUCCEEDED(bodyLayout_->GetMetrics(&tm))) {
-            measuredH = std::max(48.0f * dpiScale_, tm.height + 6.0f * dpiScale_);
-        }
-    }
 
     showConfigInline_ = (status_ == Status::MissingApiKey);
     showRetry_ = (status_ == Status::Error || status_ == Status::Done);
+    showDeepExplain_ = (isAskMode_ && !crop_.bgraPixels.empty() && status_ != Status::MissingApiKey);
     const float inlineBtnExtra = showConfigInline_ ? 48.0f * dpiScale_ : 0.0f;
     contentHeight_ = measuredH + inlineBtnExtra;
 
-    const int desiredH = std::clamp<int>(
-        static_cast<int>(std::ceil(headerH + bodyPadTop + contentHeight_ + bodyPadBot + footerH)),
-        static_cast<int>(210.0f * dpiScale_),
-        maxWinH_
-    );
+    if (!keepWindowSize) {
+        const int desiredH = userSized_
+            ? winH_
+            : std::clamp<int>(
+                static_cast<int>(std::ceil(headerH + bodyPadTop + contentHeight_ + bodyPadBot + footerH)),
+                static_cast<int>(220.0f * dpiScale_),
+                maxWinH_
+            );
 
-    if (std::abs(desiredW - winW_) >= 2 || std::abs(desiredH - winH_) >= 6) {
-        winW_ = desiredW;
-        winH_ = desiredH;
-        RECT wr{};
-        GetWindowRect(hwnd_, &wr);
-        HMONITOR hMon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        int nx = wr.left;
-        int ny = wr.top;
-        if (GetMonitorInfoW(hMon, &mi)) {
-            const int margin = static_cast<int>(8.0f * dpiScale_);
-            if (nx + winW_ > mi.rcWork.right - margin) {
-                nx = std::max<int>(mi.rcWork.left + margin, mi.rcWork.right - margin - winW_);
+        if (std::abs(desiredW - winW_) >= 2 || std::abs(desiredH - winH_) >= 6) {
+            winW_ = desiredW;
+            winH_ = desiredH;
+            RECT wr{};
+            GetWindowRect(hwnd_, &wr);
+            HMONITOR hMon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            int nx = wr.left;
+            int ny = wr.top;
+            if (GetMonitorInfoW(hMon, &mi)) {
+                const int margin = static_cast<int>(8.0f * dpiScale_);
+                if (nx + winW_ > mi.rcWork.right - margin) {
+                    nx = std::max<int>(mi.rcWork.left + margin, mi.rcWork.right - margin - winW_);
+                }
+                if (ny + winH_ > mi.rcWork.bottom - margin) {
+                    ny = std::max<int>(mi.rcWork.top + margin, mi.rcWork.bottom - margin - winH_);
+                }
             }
-            if (ny + winH_ > mi.rcWork.bottom - margin) {
-                ny = std::max<int>(mi.rcWork.top + margin, mi.rcWork.bottom - margin - winH_);
-            }
+            SetWindowPos(hwnd_, nullptr, nx, ny, winW_, winH_, SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        SetWindowPos(hwnd_, nullptr, nx, ny, winW_, winH_, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     const float fw = static_cast<float>(winW_);
     const float fh = static_cast<float>(winH_);
     rcHeader_ = D2D1::RectF(0.0f, 0.0f, fw, headerH);
 
-    const float iconSize = 28.0f * dpiScale_;
+    const float iconSize = 26.0f * dpiScale_;
     const float iconY = (headerH - iconSize) * 0.5f;
-    const float iconGap = 6.0f * dpiScale_;
+    const float iconGap = 5.0f * dpiScale_;
+    const float pillW = 36.0f * dpiScale_;
     float rx = fw - 12.0f * dpiScale_;
     rcClose_    = D2D1::RectF(rx - iconSize, iconY, rx, iconY + iconSize);
     rx -= (iconSize + iconGap);
     rcSettings_ = D2D1::RectF(rx - iconSize, iconY, rx, iconY + iconSize);
     rx -= (iconSize + iconGap);
-    rcPin_      = D2D1::RectF(rx - 38.0f * dpiScale_, iconY, rx, iconY + iconSize);
-    rx -= (38.0f * dpiScale_ + 8.0f * dpiScale_);
+    rcPin_      = D2D1::RectF(rx - pillW, iconY, rx, iconY + iconSize);
+    rx -= (pillW + iconGap);
+    rcStealth_  = D2D1::RectF(rx - pillW, iconY, rx, iconY + iconSize);
+    rx -= (pillW + iconGap);
+    rcWide_     = D2D1::RectF(rx - pillW, iconY, rx, iconY + iconSize);
+    rx -= (pillW + iconGap);
+    rcSpeak_    = D2D1::RectF(rx - pillW, iconY, rx, iconY + iconSize);
+    rx -= (pillW + 7.0f * dpiScale_);
 
     // Segmented font size control: [ A- | 16 | A+ ]
     const float fcH = 26.0f * dpiScale_;
     const float fcY = (headerH - fcH) * 0.5f;
-    const float fcBtnW = 28.0f * dpiScale_;
-    const float fcValW = 30.0f * dpiScale_;
+    const float fcBtnW = 26.0f * dpiScale_;
+    const float fcValW = 28.0f * dpiScale_;
     const float fcTotalW = fcBtnW * 2.0f + fcValW;
     rcFontGroup_ = D2D1::RectF(rx - fcTotalW, fcY, rx, fcY + fcH);
     rcFontDec_   = D2D1::RectF(rcFontGroup_.left, fcY, rcFontGroup_.left + fcBtnW, fcY + fcH);
@@ -718,42 +867,58 @@ void TranslationPopup::UpdateLayoutAndText() {
 
     const float fbtnH = 30.0f * dpiScale_;
     const float fbtnY = fh - footerH + (footerH - fbtnH) * 0.5f;
-    const float fgap = 8.0f * dpiScale_;
+    const float fgap = 6.0f * dpiScale_;
     float fx = padX;
-    rcCopyText_  = D2D1::RectF(fx, fbtnY, fx + 86.0f * dpiScale_, fbtnY + fbtnH);
-    fx += 86.0f * dpiScale_ + fgap;
-    rcCopyImage_ = D2D1::RectF(fx, fbtnY, fx + 86.0f * dpiScale_, fbtnY + fbtnH);
-    fx += 86.0f * dpiScale_ + fgap;
-    rcRecapture_ = D2D1::RectF(fx, fbtnY, fx + 86.0f * dpiScale_, fbtnY + fbtnH);
+    rcCopyText_  = D2D1::RectF(fx, fbtnY, fx + 74.0f * dpiScale_, fbtnY + fbtnH);
+    fx += 74.0f * dpiScale_ + fgap;
+    rcCopyMd_    = D2D1::RectF(fx, fbtnY, fx + 66.0f * dpiScale_, fbtnY + fbtnH);
+    fx += 66.0f * dpiScale_ + fgap;
+    rcCopyImage_ = D2D1::RectF(fx, fbtnY, fx + 64.0f * dpiScale_, fbtnY + fbtnH);
+    fx += 64.0f * dpiScale_ + fgap;
+    rcRecapture_ = D2D1::RectF(fx, fbtnY, fx + 52.0f * dpiScale_, fbtnY + fbtnH);
 
-    const float retryW = 68.0f * dpiScale_;
-    rcRetry_ = D2D1::RectF(fw - padX - retryW, fbtnY, fw - padX, fbtnY + fbtnH);
+    float frx = fw - padX;
+    const float retryW = 54.0f * dpiScale_;
+    rcRetry_ = D2D1::RectF(frx - retryW, fbtnY, frx, fbtnY + fbtnH);
+    if (showRetry_) {
+        frx -= (retryW + fgap);
+    }
+    const float deepW = 76.0f * dpiScale_;
+    rcDeepExplain_ = D2D1::RectF(frx - deepW, fbtnY, frx, fbtnY + fbtnH);
 }
 
 TranslationPopup::HitId TranslationPopup::HitTest(float x, float y) const {
     if (PtInRectF(rcClose_, x, y))     return HitId::BtnClose;
     if (PtInRectF(rcSettings_, x, y))  return HitId::BtnSettings;
     if (PtInRectF(rcPin_, x, y))       return HitId::BtnPin;
+    if (PtInRectF(rcStealth_, x, y))   return HitId::BtnStealth;
+    if (PtInRectF(rcWide_, x, y))      return HitId::BtnWide;
+    if (PtInRectF(rcSpeak_, x, y))     return HitId::BtnSpeak;
     if (PtInRectF(rcFontDec_, x, y))   return HitId::BtnFontDec;
     if (PtInRectF(rcFontVal_, x, y))   return HitId::BtnFontReset;
     if (PtInRectF(rcFontInc_, x, y))   return HitId::BtnFontInc;
     if (PtInRectF(rcCopyText_, x, y))  return HitId::BtnCopyText;
+    if (PtInRectF(rcCopyMd_, x, y))    return HitId::BtnCopyMd;
     if (PtInRectF(rcCopyImage_, x, y)) return HitId::BtnCopyImage;
     if (PtInRectF(rcRecapture_, x, y)) return HitId::BtnRecapture;
+    if (showDeepExplain_ && PtInRectF(rcDeepExplain_, x, y)) return HitId::BtnDeepExplain;
     if (showRetry_ && PtInRectF(rcRetry_, x, y)) return HitId::BtnRetry;
     if (showConfigInline_ && PtInRectF(rcConfigInline_, x, y)) return HitId::BtnConfigInline;
     if (PtInRectF(rcHeader_, x, y))    return HitId::HeaderDrag;
     return HitId::None;
 }
 
-void TranslationPopup::CopyTextToClipboard() {
+void TranslationPopup::CopyTextToClipboard(bool rawMarkdown) {
     if (translatedText_.empty()) return;
-    const size_t bytes = (translatedText_.size() + 1) * sizeof(wchar_t);
+    const std::wstring textToCopy = rawMarkdown
+        ? translatedText_
+        : RichMathDocument::ToReadablePlainText(translatedText_);
+    const size_t bytes = (textToCopy.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (!hMem) return;
     void* ptr = GlobalLock(hMem);
     if (ptr) {
-        std::memcpy(ptr, translatedText_.c_str(), bytes);
+        std::memcpy(ptr, textToCopy.c_str(), bytes);
         GlobalUnlock(hMem);
         if (OpenClipboard(hwnd_)) {
             EmptyClipboard();
@@ -761,7 +926,7 @@ void TranslationPopup::CopyTextToClipboard() {
                 GlobalFree(hMem);
             }
             CloseClipboard();
-            copyFeedbackLabel_ = L"✓ 已复制译文";
+            copyFeedbackLabel_ = rawMarkdown ? L"✓ 已复制 MD" : L"✓ 已复制文本";
             copyFeedbackUntil_ = GetTickCount64() + 1400;
             SetTimer(hwnd_, kAnimTimerId, 90, nullptr);
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -875,9 +1040,9 @@ void TranslationPopup::OnPaint(HDC targetHdc) {
     dcRt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), 3.8f * dpiScale_, 3.8f * dpiScale_), scratchBrush_.Get());
 
     if (titleFmt_) {
-        const wchar_t* title = L"DeepSeek 翻译";
+        const std::wstring& title = headerTitle_.empty() ? std::wstring(L"DeepSeek 翻译") : headerTitle_;
         scratchBrush_->SetColor(Hex(titleTxtHex, 1.0f));
-        dcRt_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFmt_.Get(),
+        dcRt_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFmt_.Get(),
                          D2D1::RectF(34.0f * dpiScale_, 0.0f, 152.0f * dpiScale_, headerH), scratchBrush_.Get());
     }
 
@@ -972,18 +1137,26 @@ void TranslationPopup::OnPaint(HDC targetHdc) {
         }
     };
 
-    drawHeaderBtn(rcPin_,      L"置顶", pinned_, hover_ == HitId::BtnPin,      priAccHex);
-    drawHeaderBtn(rcSettings_, L"⚙",    false,   hover_ == HitId::BtnSettings, capAccHex);
-    drawHeaderBtn(rcClose_,    L"×",    false,   hover_ == HitId::BtnClose,    badAccHex);
+    const bool speakingNow = (callbacks_.isSpeaking && callbacks_.isSpeaking());
+    drawHeaderBtn(rcSpeak_,    speakingNow ? L"停止" : L"朗读", speakingNow, hover_ == HitId::BtnSpeak, okAccHex);
+    drawHeaderBtn(rcWide_,     L"宽屏", wideMode_, hover_ == HitId::BtnWide,    capAccHex);
+    drawHeaderBtn(rcStealth_,  L"隐身", stealth_,  hover_ == HitId::BtnStealth, 0x06B6D4u);
+    drawHeaderBtn(rcPin_,      L"置顶", pinned_,   hover_ == HitId::BtnPin,     priAccHex);
+    drawHeaderBtn(rcSettings_, L"⚙",    false,     hover_ == HitId::BtnSettings, capAccHex);
+    drawHeaderBtn(rcClose_,    L"×",    false,     hover_ == HitId::BtnClose,   badAccHex);
 
     dcRt_->PushAxisAlignedClip(D2D1::RectF(0.0f, bodyTop_ - 2.0f * dpiScale_, fw, bodyBottom_ + 2.0f * dpiScale_),
                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    if (bodyLayout_) {
-        uint32_t txtHex = bodyTxtHex;
-        if (status_ == Status::Error || status_ == Status::MissingApiKey) txtHex = errTxtHex;
-        else if (status_ == Status::Translating && translatedText_.empty()) txtHex = mutedTxtHex;
-        scratchBrush_->SetColor(Hex(txtHex, 1.0f));
-        dcRt_->DrawTextLayout(D2D1::Point2F(rcBody_.left, bodyTop_ - scrollY_), bodyLayout_.Get(), scratchBrush_.Get());
+    {
+        const bool isErr = (status_ == Status::Error || status_ == Status::MissingApiKey);
+        RichMathTheme rt = BuildRichTheme(isErr);
+        if (status_ == Status::Translating && translatedText_.empty()) {
+            rt.textPrimary = mutedTxtHex;
+            rt.textHeading = mutedTxtHex;
+        }
+        richDoc_.Draw(dcRt_.Get(), scratchBrush_.Get(),
+                      rcBody_.left, bodyTop_ - scrollY_,
+                      bodyTop_ - 4.0f * dpiScale_, bodyBottom_ + 4.0f * dpiScale_, rt);
     }
 
     if (showConfigInline_ && btnFmt_) {
@@ -1035,16 +1208,33 @@ void TranslationPopup::OnPaint(HDC targetHdc) {
 
     const bool hasText = !translatedText_.empty();
     const bool feedbackActive = (copyFeedbackUntil_ > GetTickCount64());
-    const wchar_t* copyTxtLbl = (feedbackActive && copyFeedbackLabel_ == L"✓ 已复制译文")
-        ? L"✓ 已复制" : L"复制译文";
+    const wchar_t* copyTxtLbl = (feedbackActive && copyFeedbackLabel_ == L"✓ 已复制文本")
+        ? L"✓ 已复制" : L"复制文本";
+    const wchar_t* copyMdLbl = (feedbackActive && copyFeedbackLabel_ == L"✓ 已复制 MD")
+        ? L"✓ 已复制" : L"复制 MD";
     const wchar_t* copyImgLbl = (feedbackActive && copyFeedbackLabel_ == L"✓ 已复制截图")
-        ? L"✓ 已复制" : L"复制截图";
+        ? L"✓ 已复制" : L"复制图";
 
-    drawFooterBtn(rcCopyText_,  copyTxtLbl,  okAccHex,  hover_ == HitId::BtnCopyText,  hasText);
-    drawFooterBtn(rcCopyImage_, copyImgLbl,  priAccHex, hover_ == HitId::BtnCopyImage, !crop_.bgraPixels.empty());
-    drawFooterBtn(rcRecapture_, L"重新截屏", capAccHex, hover_ == HitId::BtnRecapture, true);
+    drawFooterBtn(rcCopyText_,  copyTxtLbl, okAccHex,  hover_ == HitId::BtnCopyText,  hasText);
+    drawFooterBtn(rcCopyMd_,    copyMdLbl,  priAccHex, hover_ == HitId::BtnCopyMd,    hasText);
+    drawFooterBtn(rcCopyImage_, copyImgLbl, priAccHex, hover_ == HitId::BtnCopyImage, !crop_.bgraPixels.empty());
+    drawFooterBtn(rcRecapture_, L"重截",    capAccHex, hover_ == HitId::BtnRecapture, true);
+    if (showDeepExplain_) {
+        const wchar_t* deepLbl = deepExplainActive_ ? L"✦ 已详析" : L"深度详析";
+        drawFooterBtn(rcDeepExplain_, deepLbl, capAccHex, hover_ == HitId::BtnDeepExplain, true);
+    }
     if (showRetry_) {
         drawFooterBtn(rcRetry_, L"重试", 0xF59E0Bu, hover_ == HitId::BtnRetry, true);
+    }
+
+    // Subtle bottom-right diagonal resize grip cue
+    scratchBrush_->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.24f)
+                                    : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f));
+    for (int g = 0; g < 3; ++g) {
+        const float off = (4.0f + g * 3.5f) * dpiScale_;
+        dcRt_->DrawLine(D2D1::Point2F(fw - off, fh - 2.0f * dpiScale_),
+                        D2D1::Point2F(fw - 2.0f * dpiScale_, fh - off),
+                        scratchBrush_.Get(), 1.1f * dpiScale_);
     }
 
     scratchBrush_->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f)
@@ -1069,8 +1259,59 @@ LRESULT CALLBACK TranslationPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         }
         break;
 
-    case WM_SETCURSOR:
+    case WM_GETMINMAXINFO:
         if (self) {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            mmi->ptMinTrackSize.x = static_cast<LONG>(480.0f * self->dpiScale_);
+            mmi->ptMinTrackSize.y = static_cast<LONG>(240.0f * self->dpiScale_);
+            return 0;
+        }
+        break;
+
+    case WM_NCHITTEST:
+        if (self) {
+            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            const int b = static_cast<int>(6.0f * self->dpiScale_);
+            const int c = static_cast<int>(14.0f * self->dpiScale_);
+            const bool L = (pt.x < wr.left + b);
+            const bool R = (pt.x >= wr.right - b);
+            const bool T = (pt.y < wr.top + b);
+            const bool B = (pt.y >= wr.bottom - b);
+            const bool cL = (pt.x < wr.left + c);
+            const bool cR = (pt.x >= wr.right - c);
+            const bool cT = (pt.y < wr.top + c);
+            const bool cB = (pt.y >= wr.bottom - c);
+            if ((T && cL) || (L && cT)) return HTTOPLEFT;
+            if ((T && cR) || (R && cT)) return HTTOPRIGHT;
+            if ((B && cL) || (L && cB)) return HTBOTTOMLEFT;
+            if ((B && cR) || (R && cB)) return HTBOTTOMRIGHT;
+            if (L) return HTLEFT;
+            if (R) return HTRIGHT;
+            if (T) return HTTOP;
+            if (B) return HTBOTTOM;
+            return HTCLIENT;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    case WM_SIZE:
+        if (self && wParam != SIZE_MINIMIZED) {
+            const int nw = LOWORD(lParam);
+            const int nh = HIWORD(lParam);
+            if (nw > 0 && nh > 0 && (nw != self->winW_ || nh != self->winH_)) {
+                self->winW_ = nw;
+                self->winH_ = nh;
+                self->userSized_ = true;
+                self->UpdateLayoutAndText(true);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        return 0;
+
+    case WM_SETCURSOR:
+        if (self && LOWORD(lParam) == HTCLIENT) {
             const bool isBtn = (self->hover_ != HitId::None && self->hover_ != HitId::HeaderDrag);
             SetCursor(isBtn ? self->hCursorHand_ : self->hCursorArrow_);
             return TRUE;
@@ -1184,6 +1425,21 @@ LRESULT CALLBACK TranslationPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             case HitId::BtnFontInc:
                 self->AdjustFontSize(self->cfg_.popupFontSize + 1.0f);
                 return 0;
+            case HitId::BtnSpeak:
+                if (self->callbacks_.onSpeakToggle && !self->translatedText_.empty()) {
+                    self->callbacks_.onSpeakToggle(self->translatedText_);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            case HitId::BtnWide:
+                self->ToggleWideMode();
+                return 0;
+            case HitId::BtnStealth:
+                self->SetStealthMode(!self->stealth_);
+                if (self->callbacks_.onStealthToggled) {
+                    self->callbacks_.onStealthToggled(self->stealth_);
+                }
+                return 0;
             case HitId::BtnPin:
                 self->pinned_ = !self->pinned_;
                 SetWindowPos(hwnd, self->pinned_ ? HWND_TOPMOST : HWND_NOTOPMOST,
@@ -1195,10 +1451,16 @@ LRESULT CALLBACK TranslationPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
                 self->OpenSettingsAndMaybeRetry();
                 return 0;
             case HitId::BtnCopyText:
-                self->CopyTextToClipboard();
+                self->CopyTextToClipboard(false);
+                return 0;
+            case HitId::BtnCopyMd:
+                self->CopyTextToClipboard(true);
                 return 0;
             case HitId::BtnCopyImage:
                 self->CopyImageToClipboard();
+                return 0;
+            case HitId::BtnDeepExplain:
+                self->TriggerDeepExplain();
                 return 0;
             case HitId::BtnRetry:
                 self->StartTranslationJob();
@@ -1238,8 +1500,9 @@ LRESULT CALLBACK TranslationPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
                 return 0;
             }
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (ctrl && wParam == 'C') {
-                self->CopyTextToClipboard();
+                self->CopyTextToClipboard(shift);
                 return 0;
             }
             if (ctrl && (wParam == VK_OEM_PLUS || wParam == VK_ADD)) {
@@ -1253,6 +1516,23 @@ LRESULT CALLBACK TranslationPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             if (ctrl && (wParam == '0' || wParam == VK_NUMPAD0)) {
                 self->AdjustFontSize(kDefaultPopupFontSize);
                 return 0;
+            }
+            const float viewH = std::max(1.0f, self->bodyBottom_ - self->bodyTop_);
+            const float maxScroll = std::max(0.0f, self->contentHeight_ - viewH);
+            if (maxScroll > 0.0f) {
+                float nextScroll = self->scrollY_;
+                if (wParam == VK_DOWN)       nextScroll += 44.0f * self->dpiScale_;
+                else if (wParam == VK_UP)    nextScroll -= 44.0f * self->dpiScale_;
+                else if (wParam == VK_NEXT)  nextScroll += viewH * 0.85f;
+                else if (wParam == VK_PRIOR) nextScroll -= viewH * 0.85f;
+                else if (wParam == VK_HOME)  nextScroll = 0.0f;
+                else if (wParam == VK_END)   nextScroll = maxScroll;
+                nextScroll = std::clamp(nextScroll, 0.0f, maxScroll);
+                if (std::abs(nextScroll - self->scrollY_) > 0.5f) {
+                    self->scrollY_ = nextScroll;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
             }
         }
         return 0;

@@ -26,7 +26,7 @@ if errorlevel 1 (
 echo [3/3] Compiling SilkMark.exe (C++20 /O2 /GL /LTCG /MT)...
 cl /nologo /utf-8 /std:c++20 /O2 /Oi /GL /MT /EHsc /W4 /DNOMINMAX /DUNICODE /D_UNICODE /DNDEBUG ^
     /I build /Fo"build\\" /Fe"SilkMark.exe" ^
-    src\main.cpp src\zoom_engine.cpp src\overlay_engine.cpp src\toast_overlay.cpp src\snap_config.cpp src\deepseek_translator.cpp src\capture_overlay.cpp src\translation_popup.cpp src\pin_overlay.cpp src\presenter_overlay.cpp src\smart_clicker.cpp src\ocr_vision.cpp src\ai_workflow.cpp src\workbench_window.cpp src\workbench_clicker.cpp src\workbench_presenter.cpp src\liquid_glass_renderer.cpp ^
+    src\main.cpp src\zoom_engine.cpp src\overlay_engine.cpp src\toast_overlay.cpp src\snap_config.cpp src\deepseek_translator.cpp src\capture_overlay.cpp src\rich_math_renderer.cpp src\tts_engine.cpp src\translation_popup.cpp src\pin_overlay.cpp src\presenter_overlay.cpp src\glass_toys.cpp src\smart_clicker.cpp src\ocr_vision.cpp src\ai_workflow.cpp src\workbench_window.cpp src\workbench_clicker.cpp src\workbench_presenter.cpp src\liquid_glass_renderer.cpp ^
     build\silkmark.res ^
     /link /LTCG /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF comdlg32.lib runtimeobject.lib
 

@@ -20,6 +20,7 @@ constexpr int kMaxPins = 24;
 constexpr UINT IDM_PIN_COPY       = 4101;
 constexpr UINT IDM_PIN_OCR        = 4102;
 constexpr UINT IDM_PIN_RESET      = 4103;
+constexpr UINT IDM_PIN_STEALTH    = 4104;
 constexpr UINT IDM_PIN_OP_100     = 4110;
 constexpr UINT IDM_PIN_OP_85      = 4111;
 constexpr UINT IDM_PIN_OP_65      = 4112;
@@ -37,6 +38,7 @@ struct PinManager::PinItem {
     int srcH = 0;
     float scale = 1.0f;
     uint8_t opacity = 255; // 64 .. 255
+    bool stealth = false;  // WDA_EXCLUDEFROMCAPTURE (invisible in screen share / OBS)
 
     bool dragging = false;
     POINT dragStartCursor{};
@@ -88,6 +90,22 @@ void PinManager::SetBorderAccent(uint32_t rgb) {
     }
 }
 
+void PinManager::ApplyPinStealth(PinItem* item) {
+    if (!item || !item->hwnd) return;
+    SetWindowDisplayAffinity(item->hwnd, item->stealth ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    InvalidateRect(item->hwnd, nullptr, FALSE);
+}
+
+void PinManager::SetGlobalStealth(bool stealth) {
+    globalStealth_ = stealth;
+    for (auto& p : pins_) {
+        if (p) {
+            p->stealth = stealth;
+            ApplyPinStealth(p.get());
+        }
+    }
+}
+
 bool PinManager::CreatePin(silk::snap::CropPayload&& payload) {
     if (!hInstance_ || payload.width <= 0 || payload.height <= 0 || payload.bgraPixels.empty()) {
         return false;
@@ -106,6 +124,7 @@ bool PinManager::CreatePin(silk::snap::CropPayload&& payload) {
     }
     item->scale = 1.0f;
     item->opacity = 255;
+    item->stealth = globalStealth_;
 
     const int x = payload.screenRect.left;
     const int y = payload.screenRect.top;
@@ -131,6 +150,7 @@ bool PinManager::CreatePin(silk::snap::CropPayload&& payload) {
     DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &borderCol, sizeof(borderCol));
 
     ApplyPinOpacity(item.get());
+    ApplyPinStealth(item.get());
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd);
 
@@ -227,8 +247,9 @@ void PinManager::PaintPin(PinItem* item, HDC hdc) {
         item->bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY
     );
 
-    // Subtle 1px crisp accent frame so white screenshots remain clearly distinguishable over white backgrounds.
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB((borderAccentRgb_ >> 16) & 0xFF, (borderAccentRgb_ >> 8) & 0xFF, borderAccentRgb_ & 0xFF));
+    // Subtle 1px crisp accent frame (cyan highlight when stealth mode is active).
+    const uint32_t frameRgb = item->stealth ? 0x06B6D4u : borderAccentRgb_;
+    HPEN pen = CreatePen(PS_SOLID, item->stealth ? 2 : 1, RGB((frameRgb >> 16) & 0xFF, (frameRgb >> 8) & 0xFF, frameRgb & 0xFF));
     HGDIOBJ oldPen = SelectObject(hdc, pen);
     HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
     Rectangle(hdc, 0, 0, cw, ch);
@@ -244,6 +265,7 @@ void PinManager::ShowPinMenu(PinItem* item) {
 
     AppendMenuW(menu, MF_STRING, IDM_PIN_COPY,  L"复制图片 (Ctrl+C)");
     AppendMenuW(menu, MF_STRING, IDM_PIN_OCR,   L"离线 OCR 识字并复制 (O)");
+    AppendMenuW(menu, MF_STRING | (item->stealth ? MF_CHECKED : 0), IDM_PIN_STEALTH, L"防录屏 / 防共享隐身 (S)");
     AppendMenuW(menu, MF_STRING, IDM_PIN_RESET, L"重置 100% 原始尺寸");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (item->opacity >= 245 ? MF_CHECKED : 0), IDM_PIN_OP_100, L"不透明度 100%");
@@ -280,6 +302,15 @@ void PinManager::ShowPinMenu(PinItem* item) {
     case IDM_PIN_OCR:
         if (cb_.onOcrRequest) {
             cb_.onOcrRequest(item->bgra, item->srcW, item->srcH);
+        }
+        break;
+    case IDM_PIN_STEALTH:
+        item->stealth = !item->stealth;
+        ApplyPinStealth(item);
+        if (cb_.onToast) {
+            cb_.onToast(item->stealth ? L"贴图已进入防录屏隐身" : L"贴图已取消防录屏隐身",
+                        item->stealth ? L"共享屏幕 / OBS 录屏中将完全不可见" : L"恢复正常屏幕捕获可见",
+                        item->stealth ? 0x06B6D4u : 0x94A3B8u);
         }
         break;
     case IDM_PIN_RESET:
@@ -397,6 +428,16 @@ LRESULT CALLBACK PinManager::PinWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         if (wParam == 'O') {
             if (mgr->cb_.onOcrRequest) {
                 mgr->cb_.onOcrRequest(item->bgra, item->srcW, item->srcH);
+            }
+            return 0;
+        }
+        if (wParam == 'S') {
+            item->stealth = !item->stealth;
+            mgr->ApplyPinStealth(item);
+            if (mgr->cb_.onToast) {
+                mgr->cb_.onToast(item->stealth ? L"贴图已进入防录屏隐身" : L"贴图已取消防录屏隐身",
+                                 item->stealth ? L"共享屏幕 / OBS 录屏中将完全不可见" : L"恢复正常屏幕捕获可见",
+                                 item->stealth ? 0x06B6D4u : 0x94A3B8u);
             }
             return 0;
         }

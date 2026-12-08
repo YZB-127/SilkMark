@@ -10,7 +10,7 @@
 
 namespace silk {
 
-inline constexpr wchar_t kAppVersion[] = L"v5.3";
+inline constexpr wchar_t kAppVersion[] = L"v5.4";
 
 struct StrokeColorPreset {
     const wchar_t* name;
@@ -133,6 +133,17 @@ struct SharedState {
     std::atomic<int>   keycastPosition{0};        // 0 = bottom-center, 1 = bottom-left, 2 = bottom-right
     std::atomic<int>   activePinCount{0};
 
+    // v5.4 Feature Pack: Laser + Smart Shape + Stealth + Privacy Blur + Ghost Window.
+    std::atomic<bool>  laserMode{false};          // Pen strokes glow & auto-fade in 1.2s
+    std::atomic<bool>  smartShapeSnap{true};      // Auto-snap straight lines, circles & rectangles
+    std::atomic<bool>  stealthMode{false};        // WDA_EXCLUDEFROMCAPTURE on Pins & AI Popups
+    std::atomic<int>   activeBlurCount{0};        // Active privacy blur patches
+    std::atomic<int>   activeGhostCount{0};       // Active ghost click-through windows
+    std::atomic<int>   ghostOpacityPct{55};       // 25 .. 85% opacity for ghosted windows
+    std::atomic<int>   ttsVoiceIndex{0};          // 0..5 voice preset (0 = auto Yaoyao/Zira)
+    std::atomic<float> ttsRate{1.0f};             // 0.8 .. 1.8x speaking rate
+    std::atomic<bool>  ttsSpeaking{false};        // Runtime flag: TTS currently active
+
     // Customizable lock-free shortcut bindings.
     std::atomic<uint32_t> zoomMods{kDefaultZoomMods};
     std::atomic<uint64_t> bindZoomReset{kDefaultZoomReset};
@@ -186,6 +197,7 @@ constexpr UINT WM_APP_SUSPEND_HOTKEYS = WM_APP + 8; // wParam: 1 = suspend, 0 = 
 constexpr UINT WM_APP_CAPTURE_ENDED  = WM_APP + 9; // Restores Fixed-mode ClipCursor after capture ends/cancels
 constexpr UINT WM_APP_OCR_DONE       = WM_APP + 10; // lParam = heap OcrToastResult* (copied to clipboard on UI thread)
 constexpr UINT WM_APP_ANNOTATE_TOOL_CHANGED = WM_APP + 11; // wParam = AnnotateTool int (posted when overlay exits tool mode via RMB)
+constexpr UINT WM_APP_TTS_STATE             = WM_APP + 12; // wParam = 1 speaking / 0 stopped
 
 // Tray menu command IDs.
 constexpr UINT IDM_OPEN_WORKBENCH   = 1000;
@@ -199,6 +211,12 @@ constexpr UINT IDM_TOGGLE_KEYCAST   = 1009;
 constexpr UINT IDM_CLOSE_ALL_PINS   = 1010;
 constexpr UINT IDM_TOGGLE_PEN       = 1011;
 constexpr UINT IDM_TOGGLE_ERASER    = 1012;
+constexpr UINT IDM_NEW_BLUR_PATCH   = 1014;
+constexpr UINT IDM_CLOSE_ALL_BLURS  = 1015;
+constexpr UINT IDM_RESTORE_GHOSTS   = 1016;
+constexpr UINT IDM_TOGGLE_STEALTH   = 1017;
+constexpr UINT IDM_CIRCLE_ASK       = 1018;
+constexpr UINT IDM_SPEAK_SELECTION  = 1019;
 constexpr UINT IDM_MODE_FIXED       = 1005;
 constexpr UINT IDM_MODE_FOLLOW      = 1006;
 constexpr UINT IDM_AUTOSTART        = 1030;
@@ -218,6 +236,10 @@ constexpr int HOTKEY_CLICKER_PICK   = 9;  // F7: Pick current cursor (X, Y) coor
 constexpr int HOTKEY_SPOTLIGHT      = 10; // Ctrl+Shift+L: Toggle Mouse Spotlight
 constexpr int HOTKEY_KEYCAST        = 11; // Ctrl+Shift+K: Toggle KeyCast HUD
 constexpr int HOTKEY_ANNOTATE_EXIT  = 13; // Dynamic ESC registered ONLY while Pen/Eraser tool is active
+constexpr int HOTKEY_CIRCLE_ASK     = 14; // Alt+Q: Circle to Ask (capture last stroke bounds -> DeepSeek)
+constexpr int HOTKEY_BLUR_PATCH     = 16; // Ctrl+Shift+B: Spawn Privacy Blur Patch
+constexpr int HOTKEY_GHOST_WINDOW   = 17; // Ctrl+Shift+T: Ghost / Restore window under cursor
+constexpr int HOTKEY_SPEAK_SELECTION = 18; // Alt+R: Global selection read-aloud / stop
 
 inline bool IsCtrlPressed() {
     return ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_LCONTROL) | GetAsyncKeyState(VK_RCONTROL)) & 0x8000) != 0;
@@ -407,6 +429,24 @@ inline void LoadConfig(SharedState& s) {
     if (kcPos < 0 || kcPos > 2) kcPos = 0;
     s.keycastPosition.store(kcPos, std::memory_order_relaxed);
 
+    s.laserMode.store(GetPrivateProfileIntW(sec, L"LaserMode", 0, ini.c_str()) != 0, std::memory_order_relaxed);
+    s.smartShapeSnap.store(GetPrivateProfileIntW(sec, L"SmartShapeSnap", 1, ini.c_str()) != 0, std::memory_order_relaxed);
+    s.stealthMode.store(GetPrivateProfileIntW(sec, L"StealthMode", 0, ini.c_str()) != 0, std::memory_order_relaxed);
+
+    int ghostOp = GetPrivateProfileIntW(sec, L"GhostOpacityPct", 55, ini.c_str());
+    if (ghostOp < 25) ghostOp = 25;
+    if (ghostOp > 85) ghostOp = 85;
+    s.ghostOpacityPct.store(ghostOp, std::memory_order_relaxed);
+
+    int ttsVoice = GetPrivateProfileIntW(sec, L"TtsVoiceIndex", 0, ini.c_str());
+    if (ttsVoice < 0 || ttsVoice > 5) ttsVoice = 0;
+    s.ttsVoiceIndex.store(ttsVoice, std::memory_order_relaxed);
+
+    int ttsRate100 = GetPrivateProfileIntW(sec, L"TtsRate100", 100, ini.c_str());
+    if (ttsRate100 < 80) ttsRate100 = 80;
+    if (ttsRate100 > 180) ttsRate100 = 180;
+    s.ttsRate.store(static_cast<float>(ttsRate100) * 0.01f, std::memory_order_relaxed);
+
     // Load custom shortcuts from [Shortcuts] section.
     const wchar_t* hkSec = L"Shortcuts";
     auto readBind = [&](const wchar_t* modKey, const wchar_t* vkKey, uint64_t defPacked) -> uint64_t {
@@ -471,6 +511,12 @@ inline void SaveConfig(const SharedState& s) {
     appendInt("SpotlightDim100",  static_cast<int>(s.spotlightDimAlpha.load(std::memory_order_relaxed) * 100.0f + 0.5f));
     appendInt("KeycastCombosOnly",s.keycastCombosOnly.load(std::memory_order_relaxed) ? 1 : 0);
     appendInt("KeycastPosition",  s.keycastPosition.load(std::memory_order_relaxed));
+    appendInt("LaserMode",        s.laserMode.load(std::memory_order_relaxed) ? 1 : 0);
+    appendInt("SmartShapeSnap",   s.smartShapeSnap.load(std::memory_order_relaxed) ? 1 : 0);
+    appendInt("StealthMode",      s.stealthMode.load(std::memory_order_relaxed) ? 1 : 0);
+    appendInt("GhostOpacityPct",  s.ghostOpacityPct.load(std::memory_order_relaxed));
+    appendInt("TtsVoiceIndex",    s.ttsVoiceIndex.load(std::memory_order_relaxed));
+    appendInt("TtsRate100",       static_cast<int>(s.ttsRate.load(std::memory_order_relaxed) * 100.0f + 0.5f));
 
     buf += "\r\n[Shortcuts]\r\n";
     appendInt("ZoomMods", static_cast<int>(s.zoomMods.load(std::memory_order_relaxed)));

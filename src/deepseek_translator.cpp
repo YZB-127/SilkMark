@@ -267,9 +267,13 @@ std::wstring BuildEndpointUrl(const std::wstring& baseUrl) {
 std::string BuildChatPayloadJson(const DeepSeekConfig& cfg,
                                  const std::string& b64Image,
                                  const std::string& mimeType,
-                                 bool includeThinkingField) {
+                                 bool includeThinkingField,
+                                 const std::wstring& userPromptOverride) {
     const std::string model = WideToUtf8(cfg.model.empty() ? L"deepseek-flash" : cfg.model);
     const std::string sysPrompt = WideToUtf8(cfg.systemPrompt.empty() ? GetDefaultSystemPrompt() : cfg.systemPrompt);
+    const std::string usrPrompt = userPromptOverride.empty()
+        ? std::string("请识别并翻译这张截图中的内容：")
+        : WideToUtf8(userPromptOverride);
 
     std::string body;
     body.reserve(b64Image.size() + 1024);
@@ -283,7 +287,7 @@ std::string BuildChatPayloadJson(const DeepSeekConfig& cfg,
     body += "\"messages\":[";
     body += "{\"role\":\"system\",\"content\":\"" + JsonEscape(sysPrompt) + "\"},";
     body += "{\"role\":\"user\",\"content\":[";
-    body += "{\"type\":\"text\",\"text\":\"请识别并翻译这张截图中的内容：\"},";
+    body += "{\"type\":\"text\",\"text\":\"" + JsonEscape(usrPrompt) + "\"},";
     body += "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:" + mimeType + ";base64," + b64Image + "\",\"detail\":\"high\"}}";
     body += "]}]}";
     return body;
@@ -604,13 +608,14 @@ DeepSeekTranslator::HttpResult DeepSeekTranslator::ExecuteRequest(
 void DeepSeekTranslator::StartTranslateAsync(const DeepSeekConfig& cfg,
                                              std::vector<uint8_t> imageBytes,
                                              std::string mimeType,
-                                             Callbacks callbacks) {
+                                             Callbacks callbacks,
+                                             std::wstring userPromptOverride) {
     Cancel();
     cancelFlag_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
     worker_ = std::thread([this, cfg, img = std::move(imageBytes), mime = std::move(mimeType),
-                           cb = std::move(callbacks)]() mutable {
+                           cb = std::move(callbacks), usrPrompt = std::move(userPromptOverride)]() mutable {
         const auto t0 = std::chrono::steady_clock::now();
 
         if (cfg.apiKey.empty()) {
@@ -626,11 +631,11 @@ void DeepSeekTranslator::StartTranslateAsync(const DeepSeekConfig& cfg,
         img.clear();
         img.shrink_to_fit();
 
-        std::string payload = BuildChatPayloadJson(cfg, b64, mime, true);
+        std::string payload = BuildChatPayloadJson(cfg, b64, mime, true, usrPrompt);
         HttpResult res = ExecuteRequest(cfg, payload, true, cb);
 
         if (!cancelFlag_.load(std::memory_order_acquire) && res.shouldRetryWithoutThinking) {
-            payload = BuildChatPayloadJson(cfg, b64, mime, false);
+            payload = BuildChatPayloadJson(cfg, b64, mime, false, usrPrompt);
             res = ExecuteRequest(cfg, payload, false, cb);
         }
 

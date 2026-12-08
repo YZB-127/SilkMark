@@ -29,6 +29,7 @@ public:
 
     bool CreatePin(silk::snap::CropPayload&& payload);
     void SetBorderAccent(uint32_t rgb);
+    void SetGlobalStealth(bool stealth);
     void CloseAll();
     int  Count() const;
 
@@ -39,6 +40,7 @@ private:
     void ClosePin(PinItem* item);
     void PaintPin(PinItem* item, HDC hdc);
     void ApplyPinOpacity(PinItem* item);
+    void ApplyPinStealth(PinItem* item);
     void ZoomPin(PinItem* item, float factor);
     void ShowPinMenu(PinItem* item);
     void NotifyCountChanged();
@@ -47,6 +49,7 @@ private:
     Callbacks cb_{};
     HCURSOR hCursorMove_ = nullptr;
     uint32_t borderAccentRgb_ = 0x38BDF8;
+    bool globalStealth_ = false;
     std::vector<std::unique_ptr<PinItem>> pins_;
 };
 

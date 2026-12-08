@@ -6,12 +6,15 @@
 #include "translation_popup.h"
 #include "pin_overlay.h"
 #include "presenter_overlay.h"
+#include "glass_toys.h"
+#include "tts_engine.h"
 #include "ocr_vision.h"
 #include "snap_config.h"
 #include "workbench_window.h"
 #include "../resources/resource.h"
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <algorithm>
@@ -45,6 +48,9 @@ silk::snap::TranslationPopup*    g_transPopup = nullptr;
 silk::pin::PinManager*           g_pinMgr     = nullptr;
 silk::presenter::SpotlightOverlay* g_spotlight = nullptr;
 silk::presenter::KeycastOverlay*   g_keycast   = nullptr;
+silk::toys::PrivacyBlurManager*    g_blurMgr   = nullptr;
+silk::toys::GhostWindowManager*    g_ghostMgr  = nullptr;
+silk::tts::TtsEngine*              g_tts       = nullptr;
 WorkbenchWindow*                 g_workbench  = nullptr;
 HHOOK                            g_mouseHook  = nullptr;
 HWND                             g_trayHwnd   = nullptr;
@@ -234,6 +240,218 @@ void TriggerClearLines() {
     }
 }
 
+void ApplyGlobalStealth(bool stealth, bool showToast = false) {
+    g_state.stealthMode.store(stealth, std::memory_order_release);
+    SaveConfig(g_state);
+    if (g_pinMgr)     g_pinMgr->SetGlobalStealth(stealth);
+    if (g_transPopup) g_transPopup->SetStealthMode(stealth);
+    if (showToast && g_toast) {
+        g_toast->ShowInfoToast(
+            stealth ? L"防录屏 / 防共享隐身已开启" : L"防录屏 / 防共享隐身已关闭",
+            stealth ? L"贴图与 AI 翻译弹窗在腾讯会议 / OBS 中完全不可见" : L"贴图与 AI 弹窗恢复正常屏幕捕获可见",
+            stealth ? 0x06B6D4u : 0x94A3B8u
+        );
+    }
+    if (g_workbench) g_workbench->Refresh();
+}
+
+void TriggerCircleToAsk() {
+    if (!g_overlay || !g_transPopup) return;
+    if (g_state.recordingShortcut.load(std::memory_order_acquire) ||
+        g_state.screenshotActive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    RECT rc{};
+    if (!g_overlay->GetLastStrokeScreenRect(rc)) {
+        if (g_toast) {
+            g_toast->ShowInfoToast(L"画圈即问 (Alt + Q)", L"请先用画笔圈出想提问的内容，再按 Alt + Q 提问", 0xF59E0Bu);
+        }
+        return;
+    }
+
+    if (static_cast<AnnotateTool>(g_state.annotateTool.load(std::memory_order_acquire)) != AnnotateTool::None) {
+        SetAnnotateTool(AnnotateTool::None, false);
+    }
+
+    const int w = std::max<int>(1, rc.right - rc.left);
+    const int h = std::max<int>(1, rc.bottom - rc.top);
+
+    // Briefly hide annotation ink for 1ms so DeepSeek sees a 100% clean unobstructed desktop crop!
+    g_overlay->SetTempHidden(true);
+    DwmFlush();
+
+    silk::snap::CropPayload payload{};
+    payload.width = w;
+    payload.height = h;
+    payload.screenRect = rc;
+    payload.bgraPixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+
+    bool captured = false;
+    HDC screenDC = GetDC(nullptr);
+    if (screenDC) {
+        HDC memDC = CreateCompatibleDC(screenDC);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP hBmp = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (memDC && hBmp && bits) {
+            HGDIOBJ old = SelectObject(memDC, hBmp);
+            if (BitBlt(memDC, 0, 0, w, h, screenDC, rc.left, rc.top, SRCCOPY)) {
+                std::memcpy(payload.bgraPixels.data(), bits, payload.bgraPixels.size());
+                for (size_t i = 3; i < payload.bgraPixels.size(); i += 4) {
+                    payload.bgraPixels[i] = 255;
+                }
+                captured = true;
+            }
+            SelectObject(memDC, old);
+        }
+        if (hBmp) DeleteObject(hBmp);
+        if (memDC) DeleteDC(memDC);
+        ReleaseDC(nullptr, screenDC);
+    }
+
+    g_overlay->SetTempHidden(false);
+
+    if (!captured) {
+        if (g_toast) {
+            g_toast->ShowInfoToast(L"画圈即问：桌面取样失败",
+                                   L"当前桌面处于锁屏或受保护界面，无法截取画面", 0xEF4444u);
+        }
+        return;
+    }
+
+    auto cfg = silk::snap::LoadSnapConfig();
+    silk::snap::TranslationPopup::Callbacks pcb{};
+    pcb.onRecapture = []() {
+        if (g_trayHwnd) PostMessageW(g_trayHwnd, WM_APP_START_CAPTURE, 0, 0);
+    };
+    pcb.onStealthToggled = [](bool st) {
+        ApplyGlobalStealth(st, true);
+    };
+    pcb.onSpeakToggle = [](const std::wstring& txt) {
+        if (!g_tts) return;
+        if (g_tts->IsSpeaking()) {
+            g_tts->Stop();
+        } else {
+            g_tts->Speak(txt, g_state.ttsRate.load(std::memory_order_relaxed),
+                         g_state.ttsVoiceIndex.load(std::memory_order_relaxed));
+        }
+    };
+    pcb.isSpeaking = []() {
+        return g_tts && g_tts->IsSpeaking();
+    };
+    const int popupTheme = ResolveWidgetTheme(g_state, g_state.popupThemeIndex.load(std::memory_order_relaxed));
+    const bool stealth = g_state.stealthMode.load(std::memory_order_relaxed);
+    g_transPopup->ShowAndAsk(std::move(payload), std::move(cfg), std::move(pcb), popupTheme, stealth);
+}
+
+bool ReadWideTextFromClipboard(HWND owner, std::wstring& outText) {
+    outText.clear();
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return false;
+    if (!OpenClipboard(owner)) return false;
+    bool ok = false;
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (hData) {
+        const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData));
+        if (ptr) {
+            outText = ptr;
+            GlobalUnlock(hData);
+            ok = true;
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+void TriggerSpeakSelection() {
+    if (!g_tts) return;
+    if (g_tts->IsSpeaking()) {
+        g_tts->Stop();
+        if (g_toast) {
+            g_toast->ShowInfoToast(L"已停止朗读", L"选中文字按 Alt + R 可随时再次朗读", 0x94A3B8u);
+        }
+        return;
+    }
+
+    // Wait briefly for Alt key release so synthetic Ctrl+C is never misinterpreted as Alt+Ctrl+C.
+    for (int i = 0; i < 16 && IsAltPressed(); ++i) {
+        Sleep(10);
+    }
+
+    // Snapshot existing plain text clipboard so we can restore it non-destructively!
+    std::wstring savedClip;
+    const bool hadSavedClip = ReadWideTextFromClipboard(g_trayHwnd, savedClip);
+    const DWORD seqBefore = GetClipboardSequenceNumber();
+
+    // Synthesize Ctrl + C into the active foreground application.
+    INPUT inputs[6]{};
+    int n = 0;
+    if (IsAltPressed()) {
+        inputs[n].type = INPUT_KEYBOARD; inputs[n].ki.wVk = VK_MENU;    inputs[n].ki.dwFlags = KEYEVENTF_KEYUP; ++n;
+    }
+    inputs[n].type = INPUT_KEYBOARD; inputs[n].ki.wVk = VK_CONTROL; inputs[n].ki.dwFlags = 0;               ++n;
+    inputs[n].type = INPUT_KEYBOARD; inputs[n].ki.wVk = 'C';        inputs[n].ki.dwFlags = 0;               ++n;
+    inputs[n].type = INPUT_KEYBOARD; inputs[n].ki.wVk = 'C';        inputs[n].ki.dwFlags = KEYEVENTF_KEYUP; ++n;
+    inputs[n].type = INPUT_KEYBOARD; inputs[n].ki.wVk = VK_CONTROL; inputs[n].ki.dwFlags = KEYEVENTF_KEYUP; ++n;
+    SendInput(static_cast<UINT>(n), inputs, sizeof(INPUT));
+
+    // Wait up to 240ms for foreground app to populate clipboard.
+    bool gotNewClip = false;
+    for (int i = 0; i < 24; ++i) {
+        Sleep(10);
+        if (GetClipboardSequenceNumber() != seqBefore) {
+            gotNewClip = true;
+            break;
+        }
+    }
+
+    std::wstring selected;
+    if (gotNewClip) {
+        ReadWideTextFromClipboard(g_trayHwnd, selected);
+        if (hadSavedClip) {
+            CopyWideTextToClipboard(g_trayHwnd, savedClip);
+        }
+    }
+
+    // Trim whitespace check
+    bool hasVisible = false;
+    for (wchar_t c : selected) {
+        if (c != L' ' && c != L'\t' && c != L'\r' && c != L'\n') {
+            hasVisible = true;
+            break;
+        }
+    }
+    if (!hasVisible) {
+        if (g_toast) {
+            g_toast->ShowInfoToast(L"全局划词朗读 (Alt + R)",
+                                   L"请先用鼠标选中一段文字，再按 Alt + R 开始朗读", 0xF59E0Bu);
+        }
+        return;
+    }
+
+    g_tts->Speak(selected, g_state.ttsRate.load(std::memory_order_relaxed),
+                 g_state.ttsVoiceIndex.load(std::memory_order_relaxed));
+
+    if (g_toast) {
+        std::wstring preview;
+        preview.reserve(32);
+        for (wchar_t c : selected) {
+            if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+            if (c == L' ' && (preview.empty() || preview.back() == L' ')) continue;
+            preview.push_back(c);
+            if (preview.size() >= 24) { preview += L"…"; break; }
+        }
+        g_toast->ShowInfoToast(L"🔊 正在朗读选中文字",
+                               L"「" + preview + L"」 · 再按 Alt + R 停止", 0x06B6D4u);
+    }
+}
+
 void StartCaptureFlow() {
     if (!g_capture || g_capture->IsActive()) return;
     if (g_transPopup) {
@@ -286,8 +504,24 @@ void StartCaptureFlow() {
             pcb.onRecapture = []() {
                 if (g_trayHwnd) PostMessageW(g_trayHwnd, WM_APP_START_CAPTURE, 0, 0);
             };
+            pcb.onStealthToggled = [](bool st) {
+                ApplyGlobalStealth(st, true);
+            };
+            pcb.onSpeakToggle = [](const std::wstring& txt) {
+                if (!g_tts) return;
+                if (g_tts->IsSpeaking()) {
+                    g_tts->Stop();
+                } else {
+                    g_tts->Speak(txt, g_state.ttsRate.load(std::memory_order_relaxed),
+                                 g_state.ttsVoiceIndex.load(std::memory_order_relaxed));
+                }
+            };
+            pcb.isSpeaking = []() {
+                return g_tts && g_tts->IsSpeaking();
+            };
             const int popupTheme = ResolveWidgetTheme(g_state, g_state.popupThemeIndex.load(std::memory_order_relaxed));
-            g_transPopup->ShowAndTranslate(std::move(payload), std::move(cfg), std::move(pcb), popupTheme);
+            const bool stealth = g_state.stealthMode.load(std::memory_order_relaxed);
+            g_transPopup->ShowAndTranslate(std::move(payload), std::move(cfg), std::move(pcb), popupTheme, stealth);
         }
     };
     cb.onCancelled = []() {
@@ -324,6 +558,10 @@ void UnregisterAppHotkeys(HWND hwnd) {
     UnregisterHotKey(hwnd, HOTKEY_SPOTLIGHT);
     UnregisterHotKey(hwnd, HOTKEY_KEYCAST);
     UnregisterHotKey(hwnd, HOTKEY_ANNOTATE_EXIT);
+    UnregisterHotKey(hwnd, HOTKEY_CIRCLE_ASK);
+    UnregisterHotKey(hwnd, HOTKEY_BLUR_PATCH);
+    UnregisterHotKey(hwnd, HOTKEY_GHOST_WINDOW);
+    UnregisterHotKey(hwnd, HOTKEY_SPEAK_SELECTION);
 }
 
 void RegisterAppHotkeys(HWND hwnd) {
@@ -351,11 +589,15 @@ void RegisterAppHotkeys(HWND hwnd) {
     regSlot(HOTKEY_CLEAR_LINES,   SLOT_CLEAR_LINES, g_state.bindClearLines.load(std::memory_order_relaxed));
     regSlot(HOTKEY_SCREENSHOT,    SLOT_SCREENSHOT,  g_state.bindScreenshot.load(std::memory_order_relaxed));
 
-    // SmartClicker AI & Presenter global hotkeys.
+    // SmartClicker AI, Presenter & v5.4 Power Toys global hotkeys.
     RegisterHotKey(hwnd, HOTKEY_CLICKER_TOGGLE, 0, VK_F6);
     RegisterHotKey(hwnd, HOTKEY_CLICKER_PICK,   0, VK_F7);
     RegisterHotKey(hwnd, HOTKEY_SPOTLIGHT,      MOD_CONTROL | MOD_SHIFT, 'L');
     RegisterHotKey(hwnd, HOTKEY_KEYCAST,        MOD_CONTROL | MOD_SHIFT, 'K');
+    RegisterHotKey(hwnd, HOTKEY_CIRCLE_ASK,     MOD_ALT, 'Q');
+    RegisterHotKey(hwnd, HOTKEY_BLUR_PATCH,     MOD_CONTROL | MOD_SHIFT, 'B');
+    RegisterHotKey(hwnd, HOTKEY_GHOST_WINDOW,   MOD_CONTROL | MOD_SHIFT, 'T');
+    RegisterHotKey(hwnd, HOTKEY_SPEAK_SELECTION, MOD_ALT, 'R');
 
     if (static_cast<AnnotateTool>(g_state.annotateTool.load(std::memory_order_acquire)) != AnnotateTool::None) {
         RegisterHotKey(hwnd, HOTKEY_ANNOTATE_EXIT, 0, VK_ESCAPE);
@@ -420,7 +662,7 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
     }
 
-    // 2. Smooth Zoom: Hold configured zoom modifiers + Mouse Wheel.
+    // 2. Smooth Zoom (configured mods + Wheel).
     if (wParam == WM_MOUSEWHEEL) {
         const uint32_t reqMods = g_state.zoomMods.load(std::memory_order_relaxed);
         if (reqMods != 0) {
@@ -522,16 +764,33 @@ void ShowTrayContextMenu(HWND hwnd) {
                 IDM_TOGGLE_SPOTLIGHT, L"鼠标聚光灯 (Ctrl+Shift+L)");
     AppendMenuW(menu, MF_STRING | (g_state.keycastEnabled.load(std::memory_order_relaxed) ? MF_CHECKED : 0),
                 IDM_TOGGLE_KEYCAST, L"按键实时回显 (Ctrl+Shift+K)");
+    AppendMenuW(menu, MF_STRING, IDM_NEW_BLUR_PATCH, L"新建隐私打码块 (Ctrl+Shift+B)");
+    AppendMenuW(menu, MF_STRING | (g_state.stealthMode.load(std::memory_order_relaxed) ? MF_CHECKED : 0),
+                IDM_TOGGLE_STEALTH, L"防录屏 / 防共享隐身模式");
     const int pins = g_state.activePinCount.load(std::memory_order_relaxed);
     if (pins > 0) {
         std::wstring pinLbl = L"关闭全部桌面贴图 (" + std::to_wstring(pins) + L" 张)";
         AppendMenuW(menu, MF_STRING, IDM_CLOSE_ALL_PINS, pinLbl.c_str());
+    }
+    const int blurs = g_state.activeBlurCount.load(std::memory_order_relaxed);
+    if (blurs > 0) {
+        std::wstring bLbl = L"关闭全部隐私打码块 (" + std::to_wstring(blurs) + L" 个)";
+        AppendMenuW(menu, MF_STRING, IDM_CLOSE_ALL_BLURS, bLbl.c_str());
+    }
+    const int ghosts = g_state.activeGhostCount.load(std::memory_order_relaxed);
+    if (ghosts > 0) {
+        std::wstring gLbl = L"还原全部幽灵窗口 (" + std::to_wstring(ghosts) + L" 个)";
+        AppendMenuW(menu, MF_STRING, IDM_RESTORE_GHOSTS, gLbl.c_str());
     }
     const auto curTool = static_cast<AnnotateTool>(g_state.annotateTool.load(std::memory_order_relaxed));
     std::wstring penLbl = L"画笔标注模式 (" + FormatBindingPacked(g_state.bindDrawBtn.load(std::memory_order_relaxed)) + L")";
     std::wstring eraLbl = L"橡皮擦模式 (" + FormatBindingPacked(g_state.bindEraserBtn.load(std::memory_order_relaxed)) + L")";
     AppendMenuW(menu, MF_STRING | (curTool == AnnotateTool::Pen ? MF_CHECKED : 0), IDM_TOGGLE_PEN, penLbl.c_str());
     AppendMenuW(menu, MF_STRING | (curTool == AnnotateTool::Eraser ? MF_CHECKED : 0), IDM_TOGGLE_ERASER, eraLbl.c_str());
+    AppendMenuW(menu, MF_STRING, IDM_CIRCLE_ASK, L"画圈即问 DeepSeek (Alt+Q)");
+    AppendMenuW(menu, MF_STRING | (g_state.ttsSpeaking.load(std::memory_order_relaxed) ? MF_CHECKED : 0),
+                IDM_SPEAK_SELECTION,
+                g_state.ttsSpeaking.load(std::memory_order_relaxed) ? L"停止朗读 (Alt+R)" : L"全局划词朗读 (Alt+R)");
     AppendMenuW(menu, MF_STRING, IDM_API_SETTINGS,  L"DeepSeek 翻译 API 设置...");
     AppendMenuW(menu, MF_STRING, IDM_RESET_ZOOM,   L"重置缩放 (100%)");
     AppendMenuW(menu, MF_STRING, IDM_CLEAR_LINES,  L"清除所有线条");
@@ -619,6 +878,18 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 if (g_workbench) g_workbench->Refresh();
             }
             break;
+        case HOTKEY_CIRCLE_ASK:
+            TriggerCircleToAsk();
+            break;
+        case HOTKEY_BLUR_PATCH:
+            if (g_blurMgr) g_blurMgr->SpawnPatchNearCursor();
+            break;
+        case HOTKEY_GHOST_WINDOW:
+            if (g_ghostMgr) g_ghostMgr->ToggleWindowUnderCursor(g_state.ghostOpacityPct.load(std::memory_order_relaxed));
+            break;
+        case HOTKEY_SPEAK_SELECTION:
+            TriggerSpeakSelection();
+            break;
         }
         return 0;
 
@@ -704,6 +975,12 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    case WM_APP_TTS_STATE:
+        g_state.ttsSpeaking.store(wParam != 0, std::memory_order_release);
+        if (g_transPopup) g_transPopup->RefreshSpeakState();
+        if (g_workbench) g_workbench->Refresh();
+        return 0;
+
     case WM_APP_TRAYICON:
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
             ShowTrayContextMenu(hwnd);
@@ -752,6 +1029,24 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case IDM_TOGGLE_ERASER:
             TriggerToggleEraser();
             break;
+        case IDM_NEW_BLUR_PATCH:
+            if (g_blurMgr) g_blurMgr->SpawnPatchNearCursor();
+            break;
+        case IDM_CLOSE_ALL_BLURS:
+            if (g_blurMgr) g_blurMgr->CloseAll();
+            break;
+        case IDM_RESTORE_GHOSTS:
+            if (g_ghostMgr) g_ghostMgr->RestoreAll(true);
+            break;
+        case IDM_TOGGLE_STEALTH:
+            ApplyGlobalStealth(!g_state.stealthMode.load(std::memory_order_relaxed), true);
+            break;
+        case IDM_CIRCLE_ASK:
+            TriggerCircleToAsk();
+            break;
+        case IDM_SPEAK_SELECTION:
+            TriggerSpeakSelection();
+            break;
         case IDM_API_SETTINGS: {
             auto cfg = silk::snap::LoadSnapConfig();
             if (silk::snap::OpenApiSettingsDialog(nullptr, cfg) && g_workbench) {
@@ -791,6 +1086,7 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_ENDSESSION:
         ClipCursor(nullptr);
+        if (g_ghostMgr) g_ghostMgr->RestoreAll(false);
         if (g_zoom) g_zoom->ResetZoom();
         return 0;
 
@@ -891,14 +1187,59 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     keycastOverlay.Initialize(hInstance);
     g_keycast = &keycastOverlay;
 
+    silk::toys::PrivacyBlurManager blurManager;
+    silk::toys::PrivacyBlurManager::Callbacks blurCb{};
+    blurCb.onToast = [](const std::wstring& title, const std::wstring& sub, uint32_t accent) {
+        if (g_toast) g_toast->ShowInfoToast(title, sub, accent);
+    };
+    blurCb.onCountChanged = []() {
+        if (g_blurMgr) {
+            g_state.activeBlurCount.store(g_blurMgr->Count(), std::memory_order_release);
+        }
+        if (g_workbench) g_workbench->Refresh();
+    };
+    blurManager.Initialize(hInstance, std::move(blurCb));
+    g_blurMgr = &blurManager;
+
+    silk::toys::GhostWindowManager ghostManager;
+    silk::toys::GhostWindowManager::Callbacks ghostCb{};
+    ghostCb.onToast = [](const std::wstring& title, const std::wstring& sub, uint32_t accent) {
+        if (g_toast) g_toast->ShowInfoToast(title, sub, accent);
+    };
+    ghostCb.onCountChanged = []() {
+        if (g_ghostMgr) {
+            g_state.activeGhostCount.store(g_ghostMgr->Count(), std::memory_order_release);
+        }
+        if (g_workbench) g_workbench->Refresh();
+    };
+    ghostManager.Initialize(std::move(ghostCb));
+    g_ghostMgr = &ghostManager;
+
+    silk::tts::TtsEngine ttsEngine;
+    silk::tts::TtsEngine::Callbacks ttsCb{};
+    ttsCb.onStateChanged = [](bool speaking, const std::wstring&) {
+        g_state.ttsSpeaking.store(speaking, std::memory_order_release);
+        if (g_trayHwnd) {
+            PostMessageW(g_trayHwnd, WM_APP_TTS_STATE, speaking ? 1 : 0, 0);
+        }
+    };
+    ttsEngine.Initialize(std::move(ttsCb));
+    g_tts = &ttsEngine;
+
+    pinManager.SetGlobalStealth(g_state.stealthMode.load(std::memory_order_relaxed));
+
     auto syncGlobalOverlayThemes = []() {
         const int popupTh = ResolveWidgetTheme(g_state, g_state.popupThemeIndex.load(std::memory_order_relaxed));
         const int capTh   = ResolveWidgetTheme(g_state, g_state.captureThemeIndex.load(std::memory_order_relaxed));
+        const int presTh  = ResolveWidgetTheme(g_state, g_state.presenterThemeIndex.load(std::memory_order_relaxed));
         if (g_transPopup) {
             g_transPopup->SetThemeIndex(popupTh);
         }
         if (g_pinMgr) {
             g_pinMgr->SetBorderAccent(GetTheme(capTh).accentPrimary);
+        }
+        if (g_blurMgr) {
+            g_blurMgr->SetBorderAccent(GetTheme(presTh).accentPrimary);
         }
         if (g_spotlight) {
             g_spotlight->RefreshParams();
@@ -956,8 +1297,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         pcb.onRecapture = []() {
             if (g_trayHwnd) PostMessageW(g_trayHwnd, WM_APP_START_CAPTURE, 0, 0);
         };
+        pcb.onStealthToggled = [](bool st) {
+            ApplyGlobalStealth(st, true);
+        };
+        pcb.onSpeakToggle = [](const std::wstring& txt) {
+            if (!g_tts) return;
+            if (g_tts->IsSpeaking()) {
+                g_tts->Stop();
+            } else {
+                g_tts->Speak(txt, g_state.ttsRate.load(std::memory_order_relaxed),
+                             g_state.ttsVoiceIndex.load(std::memory_order_relaxed));
+            }
+        };
+        pcb.isSpeaking = []() {
+            return g_tts && g_tts->IsSpeaking();
+        };
         const int popupTheme = ResolveWidgetTheme(g_state, g_state.popupThemeIndex.load(std::memory_order_relaxed));
-        g_transPopup->ShowPreview(std::move(cfg), std::move(pcb), popupTheme);
+        const bool stealth = g_state.stealthMode.load(std::memory_order_relaxed);
+        g_transPopup->ShowPreview(std::move(cfg), std::move(pcb), popupTheme, stealth);
     };
     wbCb.onPreviewToast = []() {
         if (!g_toast) return;
@@ -965,6 +1322,37 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
         const ThemePalette& tp = GetTheme(toastTh);
         std::wstring sub = std::wstring(L"当前皮肤：") + std::wstring(tp.name);
         g_toast->ShowInfoToast(L"Toast 实景预览", sub, tp.accentPrimary);
+    };
+    wbCb.onSpawnBlurPatch = []() {
+        if (g_blurMgr) g_blurMgr->SpawnPatchNearCursor();
+    };
+    wbCb.onCloseAllBlurs = []() {
+        if (g_blurMgr) g_blurMgr->CloseAll();
+    };
+    wbCb.onGhostOpacityChanged = [](int pct) {
+        if (g_ghostMgr) g_ghostMgr->ApplyOpacityPct(pct);
+    };
+    wbCb.onRestoreAllGhosts = []() {
+        if (g_ghostMgr) g_ghostMgr->RestoreAll(true);
+    };
+    wbCb.onStealthChanged = [](bool st) {
+        ApplyGlobalStealth(st, true);
+    };
+    wbCb.onCircleAsk = []() {
+        TriggerCircleToAsk();
+    };
+    wbCb.onTtsTestToggle = []() {
+        if (!g_tts) return;
+        if (g_tts->IsSpeaking()) {
+            g_tts->Stop();
+            return;
+        }
+        const int vi = g_state.ttsVoiceIndex.load(std::memory_order_relaxed);
+        const float rate = g_state.ttsRate.load(std::memory_order_relaxed);
+        const wchar_t* sample = (vi == 4 || vi == 5)
+            ? L"Hello! SilkMark global read aloud is ready. Select any text and press Alt plus R."
+            : L"你好，这是 SilkMark 全局划词朗读试听。在任意软件里选中文字，按 Alt 加 R 即可朗读。";
+        g_tts->Speak(sample, rate, vi);
     };
     wbCb.isAutoStart = []() { return IsAutoStartEnabled(); };
     wbCb.setAutoStart = [](bool en) { SetAutoStartEnabled(en); };
@@ -1003,6 +1391,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
 
     workbench.Shutdown();
     g_workbench = nullptr;
+
+    ghostManager.Shutdown();
+    g_ghostMgr = nullptr;
+
+    ttsEngine.Shutdown();
+    g_tts = nullptr;
+
+    blurManager.Shutdown();
+    g_blurMgr = nullptr;
 
     keycastOverlay.Shutdown();
     g_keycast = nullptr;

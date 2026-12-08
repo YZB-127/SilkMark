@@ -35,11 +35,12 @@ public:
     static bool EncodeBgraToImage(const uint8_t* bgraPixels, int width, int height, int strideBytes,
                                   std::vector<uint8_t>& outBytes, std::string& outMime);
 
-    // Starts an asynchronous streaming translation request. Cancels any prior in-flight request first.
+    // Starts an asynchronous streaming translation/vision-ask request. Cancels any prior in-flight request first.
     void StartTranslateAsync(const DeepSeekConfig& cfg,
                              std::vector<uint8_t> imageBytes,
                              std::string mimeType,
-                             Callbacks callbacks);
+                             Callbacks callbacks,
+                             std::wstring userPromptOverride = {});
 
     // Immediately aborts any in-flight HTTP request and joins the worker thread safely.
     void Cancel();

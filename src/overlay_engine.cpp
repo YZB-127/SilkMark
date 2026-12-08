@@ -21,7 +21,9 @@ namespace {
 constexpr wchar_t kOverlayClassName[] = L"SilkMark_DCompOverlay_Class";
 constexpr float kMinPointDistSq = 4.0f;   // 2.0px minimum distance to filter high-DPI jitter
 constexpr ULONGLONG kTrimDelayMs = 15000; // Trim GPU working set 15s after clearing
+constexpr ULONGLONG kLaserFadeMs = 1200;  // Smooth 1.2s neon laser fade-out duration
 constexpr float kEraserBaseRadiusDip = 13.0f;
+constexpr UINT WM_APP_OVERLAY_TEMP_HIDE = WM_APP + 31;
 
 inline float DistSqPointToSegment(D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b) {
     const float abx = b.x - a.x;
@@ -271,6 +273,22 @@ void OverlayEngine::ClearAll() {
     PushCommand(cmd);
 }
 
+bool OverlayEngine::GetLastStrokeScreenRect(RECT& outRect) {
+    AcquireSRWLockShared(&boundsLock_);
+    const bool valid = hasLastStrokeRect_;
+    const RECT rc = lastStrokeScreenRect_;
+    ReleaseSRWLockShared(&boundsLock_);
+    if (!valid) return false;
+    outRect = rc;
+    return (outRect.right - outRect.left >= 20) && (outRect.bottom - outRect.top >= 20);
+}
+
+void OverlayEngine::SetTempHidden(bool hidden) {
+    if (hwnd_ && IsWindow(hwnd_)) {
+        SendMessageW(hwnd_, WM_APP_OVERLAY_TEMP_HIDE, hidden ? 1 : 0, 0);
+    }
+}
+
 HCURSOR OverlayEngine::BuildPenCursor(int sizePx, uint32_t inkRgb) {
     const int hotX = static_cast<int>(std::lround(3.0f * static_cast<float>(sizePx) / 32.0f));
     const int hotY = static_cast<int>(std::lround(29.0f * static_cast<float>(sizePx) / 32.0f));
@@ -476,16 +494,192 @@ void OverlayEngine::DestroyCursors() {
     penCursorRgb_ = 0xFFFFFFFFu;
 }
 
+void OverlayEngine::UpdateLastStrokeBoundsCache(const Stroke& s) {
+    if (s.points.empty()) return;
+    const int pad = 18;
+    const int vL = virtualLeft_;
+    const int vT = virtualTop_;
+    const int vR = virtualLeft_ + virtualWidth_;
+    const int vB = virtualTop_ + virtualHeight_;
+
+    RECT rc{};
+    rc.left   = std::clamp<int>(static_cast<int>(std::floor(s.bounds.left))   + vL - pad, vL, vR - 1);
+    rc.top    = std::clamp<int>(static_cast<int>(std::floor(s.bounds.top))    + vT - pad, vT, vB - 1);
+    rc.right  = std::clamp<int>(static_cast<int>(std::ceil(s.bounds.right))   + vL + pad, static_cast<int>(rc.left) + 1, vR);
+    rc.bottom = std::clamp<int>(static_cast<int>(std::ceil(s.bounds.bottom))  + vT + pad, static_cast<int>(rc.top) + 1, vB);
+
+    AcquireSRWLockExclusive(&boundsLock_);
+    lastStrokeScreenRect_ = rc;
+    hasLastStrokeRect_ = true;
+    lastStrokeRectTick_ = GetTickCount64();
+    ReleaseSRWLockExclusive(&boundsLock_);
+}
+
+void OverlayEngine::TrySnapStrokeToShape(Stroke& s) {
+    if (!state_.smartShapeSnap.load(std::memory_order_relaxed)) return;
+    const auto& pts = s.points;
+    if (pts.size() < 6) return;
+
+    const float w = s.bounds.right - s.bounds.left;
+    const float h = s.bounds.bottom - s.bounds.top;
+    const float diag = std::hypot(w, h);
+    if (diag < 36.0f) return;
+
+    const D2D1_POINT_2F p0 = pts.front();
+    const D2D1_POINT_2F p1 = pts.back();
+    const float chord = std::hypot(p1.x - p0.x, p1.y - p0.y);
+
+    float pathLen = 0.0f;
+    for (size_t i = 1; i < pts.size(); ++i) {
+        pathLen += std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    }
+    if (pathLen < 36.0f) return;
+
+    // 1. Straight Line Snap: path length closely matches chord & minimal perpendicular deviation.
+    if (chord >= 40.0f && (pathLen / chord) <= 1.12f) {
+        const float maxAllowedDev = std::max(8.0f, chord * 0.06f);
+        const float maxDevSq = maxAllowedDev * maxAllowedDev;
+        bool isLine = true;
+        for (const auto& pt : pts) {
+            if (DistSqPointToSegment(pt, p0, p1) > maxDevSq) {
+                isLine = false;
+                break;
+            }
+        }
+        if (isLine) {
+            s.points = {p0, p1};
+            s.bounds = D2D1::RectF(
+                std::min(p0.x, p1.x), std::min(p0.y, p1.y),
+                std::max(p0.x, p1.x), std::max(p0.y, p1.y));
+            s.shapeKind = Stroke::ShapeKind::Line;
+            return;
+        }
+    }
+
+    // Closed shapes: start & end endpoints must meet within a generous hand-drawn closure threshold.
+    const bool isClosed = (chord <= std::max(44.0f, diag * 0.36f)) && (w >= 28.0f) && (h >= 28.0f);
+    if (!isClosed || pts.size() < 14) return;
+
+    // 2. Circle / Ellipse Snap: normalized radial distance around bounding-box center stays near 1.0.
+    const float cx = (s.bounds.left + s.bounds.right) * 0.5f;
+    const float cy = (s.bounds.top + s.bounds.bottom) * 0.5f;
+    const float rx = w * 0.5f;
+    const float ry = h * 0.5f;
+    {
+        float sumErr = 0.0f;
+        float maxErr = 0.0f;
+        for (const auto& pt : pts) {
+            const float nx = (pt.x - cx) / rx;
+            const float ny = (pt.y - cy) / ry;
+            const float err = std::fabs(std::hypot(nx, ny) - 1.0f);
+            sumErr += err;
+            maxErr = std::max(maxErr, err);
+        }
+        const float meanErr = sumErr / static_cast<float>(pts.size());
+        if (meanErr <= 0.17f && maxErr <= 0.40f) {
+            float finalRx = rx;
+            float finalRy = ry;
+            const float aspect = rx / ry;
+            if (aspect >= 0.80f && aspect <= 1.25f) {
+                const float r = (rx + ry) * 0.5f;
+                finalRx = r;
+                finalRy = r;
+            }
+            constexpr int kSegs = 48;
+            constexpr float kTwoPi = 6.28318530718f;
+            s.points.clear();
+            s.points.reserve(kSegs + 1);
+            for (int i = 0; i <= kSegs; ++i) {
+                const float ang = kTwoPi * static_cast<float>(i) / static_cast<float>(kSegs);
+                s.points.push_back({cx + finalRx * std::cos(ang), cy + finalRy * std::sin(ang)});
+            }
+            s.bounds = D2D1::RectF(cx - finalRx, cy - finalRy, cx + finalRx, cy + finalRy);
+            s.shapeKind = Stroke::ShapeKind::Ellipse;
+            return;
+        }
+    }
+
+    // 3. Rectangle Snap: points hug the 4 axis-aligned edges of the bounding box with full 4-side coverage.
+    {
+        const float tol = std::max(12.0f, std::min(w, h) * 0.16f);
+        size_t onEdgeCount = 0;
+        int sideHits[4] = {0, 0, 0, 0};
+        for (const auto& pt : pts) {
+            const float dL = std::fabs(pt.x - s.bounds.left);
+            const float dR = std::fabs(pt.x - s.bounds.right);
+            const float dT = std::fabs(pt.y - s.bounds.top);
+            const float dB = std::fabs(pt.y - s.bounds.bottom);
+            const float best = std::min({dL, dR, dT, dB});
+            if (best <= tol) {
+                ++onEdgeCount;
+                if (best == dL) ++sideHits[0];
+                else if (best == dR) ++sideHits[1];
+                else if (best == dT) ++sideHits[2];
+                else ++sideHits[3];
+            }
+        }
+        const float ratio = static_cast<float>(onEdgeCount) / static_cast<float>(pts.size());
+        if (ratio >= 0.82f && sideHits[0] >= 2 && sideHits[1] >= 2 && sideHits[2] >= 2 && sideHits[3] >= 2) {
+            const float L = s.bounds.left;
+            const float T = s.bounds.top;
+            const float R = s.bounds.right;
+            const float B = s.bounds.bottom;
+            s.points = {{L, T}, {R, T}, {R, B}, {L, B}, {L, T}};
+            s.shapeKind = Stroke::ShapeKind::Rect;
+            return;
+        }
+    }
+}
+
+bool OverlayEngine::HasActiveLaserStrokes() const {
+    for (const auto& s : completedStrokes_) {
+        if (s.isLaser) return true;
+    }
+    return false;
+}
+
+void OverlayEngine::PruneExpiredLaserStrokes(ULONGLONG nowTick) {
+    bool removedAny = false;
+    for (size_t i = completedStrokes_.size(); i > 0; --i) {
+        const auto& s = completedStrokes_[i - 1];
+        if (s.isLaser && s.finishTick > 0 && (nowTick - s.finishTick) >= kLaserFadeMs) {
+            completedStrokes_.erase(completedStrokes_.begin() + static_cast<ptrdiff_t>(i - 1));
+            removedAny = true;
+        }
+    }
+    if (removedAny) {
+        const bool anyLeft = !completedStrokes_.empty() || hasActiveStroke_;
+        state_.hasStrokes.store(anyLeft, std::memory_order_release);
+        if (!anyLeft && toolMode_ == AnnotateTool::None) {
+            if (overlayVisible_) {
+                if (graphicsReady_) {
+                    d2dContext_->BeginDraw();
+                    d2dContext_->Clear(D2D1::ColorF(0, 0, 0, 0));
+                    d2dContext_->EndDraw();
+                    swapChain_->Present(0, 0);
+                }
+                ShowWindow(hwnd_, SW_HIDE);
+                overlayVisible_ = false;
+            }
+            needsRender_ = false;
+            needsTrim_ = true;
+            lastClearTick_ = nowTick;
+        } else {
+            needsRender_ = true;
+        }
+    }
+}
+
 void OverlayEngine::StartLocalStroke(float lx, float ly, float width, uint32_t colorRgb) {
     if (hasActiveStroke_ && !activeStroke_.points.empty()) {
-        if (graphicsReady_ && activeStroke_.points.size() >= 2) {
-            activeStroke_.bakedGeometry = BuildSmoothGeometry(activeStroke_.points);
-        }
-        completedStrokes_.push_back(std::move(activeStroke_));
+        FinishActiveStroke();
     }
     activeStroke_ = Stroke{};
     activeStroke_.width = width;
     activeStroke_.colorRgb = colorRgb;
+    activeStroke_.isLaser = state_.laserMode.load(std::memory_order_relaxed);
+    activeStroke_.finishTick = 0;
+    activeStroke_.shapeKind = Stroke::ShapeKind::Freehand;
     activeStroke_.bounds = D2D1::RectF(lx, ly, lx, ly);
     activeStroke_.points.reserve(128);
     activeStroke_.points.push_back({lx, ly});
@@ -517,8 +711,13 @@ void OverlayEngine::AddLocalPoint(float lx, float ly) {
 void OverlayEngine::FinishActiveStroke() {
     state_.isDrawing.store(false, std::memory_order_relaxed);
     if (hasActiveStroke_ && !activeStroke_.points.empty()) {
+        UpdateLastStrokeBoundsCache(activeStroke_);
+        TrySnapStrokeToShape(activeStroke_);
+        if (activeStroke_.isLaser) {
+            activeStroke_.finishTick = GetTickCount64();
+        }
         if (graphicsReady_ && activeStroke_.points.size() >= 2) {
-            activeStroke_.bakedGeometry = BuildSmoothGeometry(activeStroke_.points);
+            activeStroke_.bakedGeometry = BuildSmoothGeometry(activeStroke_.points, activeStroke_.shapeKind);
         }
         completedStrokes_.push_back(std::move(activeStroke_));
         activeStroke_ = Stroke{};
@@ -600,20 +799,22 @@ void OverlayEngine::ApplyToolMode(AnnotateTool next) {
             SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, exStyle & ~WS_EX_TRANSPARENT);
         }
         needsTrim_ = false;
-        if (!overlayVisible_) {
-            needsRender_ = true;
-            RenderFrame();
+        if (!tempHidden_) {
+            if (!overlayVisible_) {
+                needsRender_ = true;
+                RenderFrame();
+            }
+            SetWindowPos(
+                hwnd_,
+                HWND_TOPMOST,
+                virtualLeft_,
+                virtualTop_,
+                virtualWidth_,
+                virtualHeight_,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            );
+            overlayVisible_ = true;
         }
-        SetWindowPos(
-            hwnd_,
-            HWND_TOPMOST,
-            virtualLeft_,
-            virtualTop_,
-            virtualWidth_,
-            virtualHeight_,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED
-        );
-        overlayVisible_ = true;
 
         HCURSOR cur = (next == AnnotateTool::Pen) ? penCursor_ : eraserCursor_;
         if (cur) {
@@ -746,6 +947,22 @@ LRESULT CALLBACK OverlayEngine::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                              static_cast<WPARAM>(AnnotateTool::None), 0);
             }
             return 0;
+        }
+        return 0;
+
+    case WM_APP_OVERLAY_TEMP_HIDE:
+        if (self) {
+            const bool hide = (wParam != 0);
+            self->tempHidden_ = hide;
+            if (hide) {
+                if (self->overlayVisible_) {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            } else {
+                if (self->overlayVisible_) {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
         }
         return 0;
 
@@ -1020,7 +1237,8 @@ void OverlayEngine::ResizeToVirtualScreen() {
     }
 }
 
-Microsoft::WRL::ComPtr<ID2D1PathGeometry> OverlayEngine::BuildSmoothGeometry(const std::vector<D2D1_POINT_2F>& pts) {
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> OverlayEngine::BuildSmoothGeometry(
+    const std::vector<D2D1_POINT_2F>& pts, Stroke::ShapeKind kind) {
     if (!d2dFactory_ || pts.size() < 2) return nullptr;
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> geom;
@@ -1030,8 +1248,14 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> OverlayEngine::BuildSmoothGeometry(con
     if (FAILED(geom->Open(&sink))) return nullptr;
 
     sink->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-    if (pts.size() == 2) {
-        sink->AddLine(pts[1]);
+    if (pts.size() == 2 || kind == Stroke::ShapeKind::Line || kind == Stroke::ShapeKind::Rect ||
+        kind == Stroke::ShapeKind::Ellipse) {
+        for (size_t i = 1; i < pts.size(); ++i) {
+            sink->AddLine(pts[i]);
+        }
+        sink->EndFigure((kind == Stroke::ShapeKind::Rect || kind == Stroke::ShapeKind::Ellipse)
+                            ? D2D1_FIGURE_END_CLOSED
+                            : D2D1_FIGURE_END_OPEN);
     } else {
         // Quadratic Bezier smoothing through midpoints for silky-smooth hand-drawn curves.
         D2D1_POINT_2F firstMid = {
@@ -1048,8 +1272,8 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> OverlayEngine::BuildSmoothGeometry(con
             sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(pts[i], mid));
         }
         sink->AddLine(pts.back());
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
     }
-    sink->EndFigure(D2D1_FIGURE_END_OPEN);
     sink->Close();
     return geom;
 }
@@ -1164,25 +1388,32 @@ void OverlayEngine::RenderFrame() {
     }
 
     const float dpiScale = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
+    const ULONGLONG nowTick = GetTickCount64();
 
-    uint32_t lastBrushRgb = 0xFFFFFFFFu;
-    auto applyStrokeColor = [this, &lastBrushRgb](uint32_t rgb) {
-        if (rgb == lastBrushRgb) return;
-        lastBrushRgb = rgb;
-        const float cr = static_cast<float>((rgb >> 16) & 0xFF) / 255.0f;
-        const float cg = static_cast<float>((rgb >> 8)  & 0xFF) / 255.0f;
-        const float cb = static_cast<float>(rgb & 0xFF) / 255.0f;
-        if (redBrush_)  redBrush_->SetColor(D2D1::ColorF(cr, cg, cb, 0.95f));
-        if (glowBrush_) glowBrush_->SetColor(D2D1::ColorF(cr, cg, cb, 0.22f));
-    };
-
-    auto drawStroke = [this, dpiScale, &applyStrokeColor](Stroke& s, bool bakeIfMissing) {
+    auto drawStroke = [this, dpiScale, nowTick](Stroke& s, bool bakeIfMissing) {
         if (s.points.empty()) return;
-        applyStrokeColor(s.colorRgb);
+
+        float fadeAlpha = 1.0f;
+        if (s.isLaser && s.finishTick > 0) {
+            const float progress = std::clamp(
+                static_cast<float>(nowTick - s.finishTick) / static_cast<float>(kLaserFadeMs),
+                0.0f, 1.0f);
+            const float inv = 1.0f - progress;
+            fadeAlpha = inv * inv; // silky quadratic fade-out
+            if (fadeAlpha <= 0.01f) return;
+        }
+
+        const float cr = static_cast<float>((s.colorRgb >> 16) & 0xFF) / 255.0f;
+        const float cg = static_cast<float>((s.colorRgb >> 8)  & 0xFF) / 255.0f;
+        const float cb = static_cast<float>(s.colorRgb & 0xFF) / 255.0f;
+        if (redBrush_)  redBrush_->SetColor(D2D1::ColorF(cr, cg, cb, 0.95f * fadeAlpha));
+        if (glowBrush_) glowBrush_->SetColor(D2D1::ColorF(cr, cg, cb, (s.isLaser ? 0.42f : 0.22f) * fadeAlpha));
+
         const float pxWidth = s.width * dpiScale;
         if (s.points.size() == 1) {
             D2D1_ELLIPSE dot = D2D1::Ellipse(s.points[0], pxWidth * 0.5f, pxWidth * 0.5f);
-            D2D1_ELLIPSE glow = D2D1::Ellipse(s.points[0], pxWidth * 0.5f + 2.0f * dpiScale, pxWidth * 0.5f + 2.0f * dpiScale);
+            D2D1_ELLIPSE glow = D2D1::Ellipse(s.points[0], pxWidth * 0.5f + (s.isLaser ? 4.5f : 2.0f) * dpiScale,
+                                              pxWidth * 0.5f + (s.isLaser ? 4.5f : 2.0f) * dpiScale);
             d2dContext_->FillEllipse(glow, glowBrush_.Get());
             d2dContext_->FillEllipse(dot, redBrush_.Get());
             return;
@@ -1190,15 +1421,20 @@ void OverlayEngine::RenderFrame() {
 
         Microsoft::WRL::ComPtr<ID2D1PathGeometry> geom = s.bakedGeometry;
         if (!geom) {
-            geom = BuildSmoothGeometry(s.points);
+            geom = BuildSmoothGeometry(s.points, s.shapeKind);
             if (bakeIfMissing) {
                 s.bakedGeometry = geom;
             }
         }
         if (geom) {
-            // Subtle outer glow + crisp vivid core for high contrast on light & dark screens.
-            d2dContext_->DrawGeometry(geom.Get(), glowBrush_.Get(), pxWidth + 3.5f * dpiScale, roundStrokeStyle_.Get());
+            const float glowExpand = (s.isLaser ? 7.5f : 3.5f) * dpiScale;
+            d2dContext_->DrawGeometry(geom.Get(), glowBrush_.Get(), pxWidth + glowExpand, roundStrokeStyle_.Get());
             d2dContext_->DrawGeometry(geom.Get(), redBrush_.Get(), pxWidth, roundStrokeStyle_.Get());
+            if (s.isLaser && redBrush_) {
+                // Radiant white-hot inner laser core!
+                redBrush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f * fadeAlpha));
+                d2dContext_->DrawGeometry(geom.Get(), redBrush_.Get(), std::max(1.5f, pxWidth * 0.42f), roundStrokeStyle_.Get());
+            }
         }
     };
 
@@ -1255,9 +1491,14 @@ void OverlayEngine::ThreadMain(HINSTANCE hInstance) {
     }
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
-        // Compute wait timeout: INFINITE when completely idle, or remaining trim delay after ClearAll.
+        const bool laserAnimating = HasActiveLaserStrokes();
+        if (laserAnimating) {
+            PruneExpiredLaserStrokes(GetTickCount64());
+        }
+
+        // Compute wait timeout: INFINITE when completely idle, 0 while laser fading/rendering, or trim delay.
         DWORD timeout = INFINITE;
-        if (needsRender_) {
+        if (needsRender_ || HasActiveLaserStrokes()) {
             timeout = 0;
         } else if (needsTrim_ && graphicsReady_ && toolMode_ == AnnotateTool::None) {
             ULONGLONG elapsed = GetTickCount64() - lastClearTick_;
@@ -1289,7 +1530,14 @@ void OverlayEngine::ThreadMain(HINSTANCE hInstance) {
 
         ProcessCommands();
 
-        if (needsRender_) {
+        if (HasActiveLaserStrokes()) {
+            PruneExpiredLaserStrokes(GetTickCount64());
+            if (HasActiveLaserStrokes()) {
+                needsRender_ = true;
+            }
+        }
+
+        if (needsRender_ && !tempHidden_) {
             RenderFrame();
             // After Present(1, 0) returned on VSync, immediately drain any commands accumulated during Present.
             ProcessCommands();
